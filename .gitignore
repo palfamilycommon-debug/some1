@@ -3,3 +3,6 @@ dev.env
 prod.env
 .env.example
 improvements.md 
+backend.md
+dbschema.md
+read.md

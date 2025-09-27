@@ -27,7 +27,7 @@ export const validatePagination = (req: Request, res: Response, next: NextFuncti
   const limit = parseInt(req.query.limit as string) || 20;
   
   if (page < 1) req.query.page = '1';
-  if (limit < 1 || limit > 100) req.query.limit = '20';
+  if (limit < 1 || limit > 1000) req.query.limit = '20'; // Allow up to 1000 for loading all products
   
   next();
 };

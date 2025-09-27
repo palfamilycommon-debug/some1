@@ -68,6 +68,14 @@ export default function Settings() {
 
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Validate phone number format
+    const phoneRegex = /^[0-9]{10}$/;
+    if (newUser.phone && !phoneRegex.test(newUser.phone)) {
+      setMessage('Phone number must be exactly 10 digits');
+      return;
+    }
+
     setLoading(true);
     try {
       const response = await fetch('/api/users', {
@@ -150,14 +158,32 @@ export default function Settings() {
 
   const handleProfileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const { name, value } = e.target;
-    setProfile(prevProfile => ({
-      ...prevProfile,
-      [name]: value,
-    }));
+
+    // For phone field, only allow numeric characters
+    if (name === 'phone') {
+      const numericValue = value.replace(/\D/g, ''); // Remove all non-numeric characters
+      setProfile(prevProfile => ({
+        ...prevProfile,
+        [name]: numericValue,
+      }));
+    } else {
+      setProfile(prevProfile => ({
+        ...prevProfile,
+        [name]: value,
+      }));
+    }
   };
 
   const handleProfileSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Validate phone number format
+    const phoneRegex = /^[0-9]{10}$/;
+    if (profile.phone && !phoneRegex.test(profile.phone)) {
+      setMessage('Phone number must be exactly 10 digits');
+      return;
+    }
+
     setLoading(true);
     try {
       const response = await fetch('/api/profile', {
@@ -262,6 +288,10 @@ export default function Settings() {
                 name="phone"
                 value={profile.phone}
                 onChange={handleProfileChange}
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={10}
+                placeholder="Enter phone number"
                 className="mt-1 block w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-white"
               />
             </div>
@@ -370,7 +400,14 @@ export default function Settings() {
                     <input
                       type="tel"
                       value={newUser.phone}
-                      onChange={(e) => setNewUser({...newUser, phone: e.target.value})}
+                      onChange={(e) => {
+                        const numericValue = e.target.value.replace(/\D/g, '');
+                        setNewUser({...newUser, phone: numericValue});
+                      }}
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={10}
+                      placeholder="Enter phone number"
                       className="mt-1 block w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-gray-50 dark:bg-gray-700 text-gray-900 dark:text-white"
                     />
                   </div>

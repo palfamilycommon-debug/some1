@@ -84,6 +84,9 @@ router.get('/', async (req: Request, res: Response) => {
       revenue: parseFloat(row.revenue) || 0
     }));
     
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     res.json({ data: formattedData });
   } catch (error) {
     logger.error('Error fetching reports data', error instanceof Error ? error.message : String(error));
@@ -98,60 +101,195 @@ router.get('/dashboard', async (req: Request, res: Response) => {
   const client = await pool.connect();
   try {
     const today = new Date().toISOString().split('T')[0];
-    
+    console.log('🔍 Dashboard API - Getting metrics for date:', today);
+    console.log('👤 Session userId:', (req as any).session?.userId);
+
+    // Get merchant ID from session user
+    const userResult = await client.query(
+      'SELECT merchant_id FROM oms.users WHERE user_id = $1',
+      [(req as any).session.userId]
+    );
+
+    console.log('👤 User lookup result:', userResult.rows);
+
+    if (userResult.rows.length === 0) {
+      console.error('❌ User not found for dashboard metrics');
+      return res.status(401).json({ message: 'User not found' });
+    }
+
+    const merchantId = userResult.rows[0].merchant_id;
+    console.log('🏪 Merchant ID:', merchantId);
+
     const todayOrdersResult = await client.query(`
       SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as revenue
-      FROM oms.orders 
+      FROM oms.orders
       WHERE DATE(created_at) = $1 AND merchant_id = $2
-    `, [today, (req as any).session.merchantId || 1]);
+    `, [today, merchantId]);
+
+    console.log('📊 Today orders result:', todayOrdersResult.rows[0]);
 
     const pendingOrdersResult = await client.query(`
       SELECT COUNT(*) as count
-      FROM oms.orders 
+      FROM oms.orders
       WHERE status = 'pending' AND merchant_id = $1
-    `, [(req as any).session.merchantId || 1]);
+    `, [merchantId]);
+
+    console.log('📊 Pending orders result:', pendingOrdersResult.rows[0]);
 
     const lowStockResult = await client.query(`
       SELECT COUNT(*) as count
       FROM oms.inventory i
       JOIN oms.products p ON i.product_id = p.product_id
       WHERE i.quantity_available <= i.reorder_level AND p.merchant_id = $1
-    `, [(req as any).session.merchantId || 1]);
+    `, [merchantId]);
+
+    console.log('📊 Low stock result:', lowStockResult.rows[0]);
+
+    // Get total products and total stock
+    const productsResult = await client.query(`
+      SELECT
+        COUNT(*) as total_products,
+        COALESCE(SUM(i.quantity_available), 0) as total_stock
+      FROM oms.products p
+      JOIN oms.inventory i ON p.product_id = i.product_id
+      WHERE p.merchant_id = $1
+    `, [merchantId]);
+
+    console.log('📊 Products result:', productsResult.rows[0]);
 
     const monthlyRevenueResult = await client.query(`
-      SELECT 
+      SELECT
         DATE_TRUNC('month', created_at) as month,
         SUM(total_amount) as revenue,
         COUNT(*) as orders
-      FROM oms.orders 
-      WHERE created_at >= DATE_TRUNC('month', CURRENT_DATE - INTERVAL '11 months')
+      FROM oms.orders
+      WHERE created_at >= DATE_TRUNC('month', CURRENT_DATE - INTERVAL '11 months') AND merchant_id = $1
       GROUP BY DATE_TRUNC('month', created_at)
       ORDER BY month
-    `);
+    `, [merchantId]);
+
+    console.log('📊 Monthly revenue result:', monthlyRevenueResult.rows);
 
     const channelPerformanceResult = await client.query(`
-      SELECT 
-        channel,
+      SELECT
+        order_source as channel,
         COUNT(*) as orders,
         SUM(total_amount) as revenue
-      FROM oms.orders 
-      WHERE created_at >= CURRENT_DATE - INTERVAL '30 days'
-      GROUP BY channel
-    `);
+      FROM oms.orders
+      WHERE created_at >= CURRENT_DATE - INTERVAL '30 days' AND merchant_id = $1
+      GROUP BY order_source
+    `, [merchantId]);
+
+    console.log('📊 Channel performance result:', channelPerformanceResult.rows);
+
+    const totalOrders = monthlyRevenueResult.rows.reduce((sum, month) => sum + parseInt(month.orders), 0);
+    const totalRevenue = monthlyRevenueResult.rows.reduce((sum, month) => sum + parseFloat(month.revenue), 0);
+
+    console.log('📊 Calculated totals - Orders:', totalOrders, 'Revenue:', totalRevenue);
 
     const metrics = {
       todayOrders: parseInt(todayOrdersResult.rows[0].count),
       todayRevenue: parseFloat(todayOrdersResult.rows[0].revenue),
       pendingOrders: parseInt(pendingOrdersResult.rows[0].count),
       lowStockProducts: parseInt(lowStockResult.rows[0].count),
+      totalOrders,
+      totalRevenue,
+      totalProducts: parseInt(productsResult.rows[0].total_products),
+      totalStock: parseInt(productsResult.rows[0].total_stock),
       monthlyRevenue: monthlyRevenueResult.rows,
       channelPerformance: channelPerformanceResult.rows
     };
 
+    console.log('📦 Final dashboard metrics:', metrics);
+
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     res.json(metrics);
   } catch (error) {
     logger.error('Error fetching dashboard metrics', error instanceof Error ? error.message : String(error));
     res.status(500).json({ message: 'Failed to fetch dashboard metrics' });
+  } finally {
+    client.release();
+  }
+});
+
+// Debug endpoint for dashboard data
+router.get('/debug-dashboard', async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    console.log('🔍 Debug Dashboard - Session userId:', (req as any).session?.userId);
+
+    const userResult = await client.query(
+      'SELECT user_id, merchant_id, username FROM oms.users WHERE user_id = $1',
+      [(req as any).session.userId]
+    );
+
+    if (userResult.rows.length === 0) {
+      return res.json({ error: 'User not found', sessionUserId: (req as any).session?.userId });
+    }
+
+    const user = userResult.rows[0];
+    console.log('👤 Debug user:', user);
+
+    // Count orders for this merchant
+    const ordersResult = await client.query(
+      'SELECT COUNT(*) as total_orders, COUNT(CASE WHEN status = \'pending\' THEN 1 END) as pending_orders FROM oms.orders WHERE merchant_id = $1',
+      [user.merchant_id]
+    );
+
+    // Count products
+    const productsResult = await client.query(
+      'SELECT COUNT(*) as total_products FROM oms.products WHERE merchant_id = $1',
+      [user.merchant_id]
+    );
+
+    // Count low stock products
+    const lowStockResult = await client.query(`
+      SELECT COUNT(*) as low_stock_count
+      FROM oms.inventory i
+      JOIN oms.products p ON i.product_id = p.product_id
+      WHERE i.quantity_available <= i.reorder_level AND p.merchant_id = $1
+    `, [user.merchant_id]);
+
+    // Get total stock (sum of all quantities)
+    const totalStockResult = await client.query(`
+      SELECT COALESCE(SUM(i.quantity_available), 0) as total_stock
+      FROM oms.inventory i
+      JOIN oms.products p ON i.product_id = p.product_id
+      WHERE p.merchant_id = $1
+    `, [user.merchant_id]);
+
+    // Get today's orders
+    const today = new Date().toISOString().split('T')[0];
+    const todayOrdersResult = await client.query(`
+      SELECT COUNT(*) as today_orders, COALESCE(SUM(total_amount), 0) as today_revenue
+      FROM oms.orders
+      WHERE DATE(created_at) = $1 AND merchant_id = $2
+    `, [today, user.merchant_id]);
+
+    console.log('📊 Debug data:', {
+      user,
+      orders: ordersResult.rows[0],
+      products: productsResult.rows[0],
+      lowStock: lowStockResult.rows[0],
+      totalStock: totalStockResult.rows[0],
+      todayOrders: todayOrdersResult.rows[0]
+    });
+
+    res.json({
+      user: userResult.rows[0],
+      totalOrders: ordersResult.rows[0].total_orders,
+      pendingOrders: ordersResult.rows[0].pending_orders,
+      totalProducts: productsResult.rows[0].total_products,
+      totalStock: parseInt(totalStockResult.rows[0].total_stock),
+      todayOrders: todayOrdersResult.rows[0].today_orders,
+      todayRevenue: todayOrdersResult.rows[0].today_revenue,
+      debugDate: new Date().toISOString()
+    });
+  } catch (error) {
+    logger.error('Error in debug dashboard', error instanceof Error ? error.message : String(error));
+    res.status(500).json({ message: 'Failed to debug dashboard' });
   } finally {
     client.release();
   }

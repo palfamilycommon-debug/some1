@@ -1,8 +1,13 @@
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 
+interface User {
+  username: string;
+  role: string;
+}
+
 interface AuthContextType {
-  user: { username: string; role: string } | null;
-  login: (email: string, password: string) => Promise<{ username: string; role: string }>;
+  user: User | null;
+  login: (email: string, password: string) => Promise<User>;
   signup: (username: string, email: string, password: string) => Promise<void>;
   logout: () => void;
 }
@@ -10,14 +15,16 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
-  const [user, setUser] = useState<{ username: string; role: string } | null>(null);
+  const [user, setUser] = useState<User | null>(null);
 
   useEffect(() => {
-    // Clear any existing user data on app start
-    localStorage.removeItem('user');
+    const storedUser = localStorage.getItem('user');
+    if (storedUser) {
+      setUser(JSON.parse(storedUser));
+    }
   }, []);
 
-  const login = async (email: string, password: string) => {
+  const login = async (email: string, password: string): Promise<User> => {
     const response = await fetch('/api/auth/login', {
       method: 'POST',
       headers: {
@@ -33,8 +40,13 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
 
     const data = await response.json();
-    const userData = { username: data.username, role: data.role };
+    const userData: User = { username: data.username, role: data.role };
+
+    // Use a microtask to ensure state update is processed
+    await new Promise(resolve => setTimeout(resolve, 0));
+
     setUser(userData);
+    localStorage.setItem('user', JSON.stringify(userData));
     return userData;
   };
 
@@ -54,11 +66,14 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     }
 
     const data = await response.json();
-    setUser({ username: data.username, role: data.role });
+    const userData: User = { username: data.username, role: data.role };
+    setUser(userData);
+    localStorage.setItem('user', JSON.stringify(userData));
   };
 
   const logout = () => {
     setUser(null);
+    localStorage.removeItem('user');
   };
 
   return (

@@ -5,7 +5,7 @@ import { validateOrder, ValidationResult } from './utils/validation.ts';
 import { validatePagination, validateQuantity } from './middleware/validation.ts';
 import { ORDER_STATUS, PAYMENT_METHODS, MESSAGES } from './utils/constants.ts';
 import { authenticateUser } from './middleware/auth.ts';
-import { cacheMiddleware, invalidateCache } from './middleware/cache.ts';
+import { cacheMiddleware, invalidateUserCache } from './middleware/cache.ts';
 import multer from 'multer';
 import csv from 'csv-parser';
 import { Readable } from 'stream';
@@ -20,7 +20,7 @@ router.get('/', validatePagination, cacheMiddleware(30), async (req: Request, re
   try {
     const { page = 1, limit = 10, status, channel, search } = req.query;
     const offset = (Number(page) - 1) * Number(limit);
-    const limitNum = Math.min(Number(limit), 100); // Cap at 100
+    const limitNum = Math.min(Number(limit), 1000); // Allow higher limits for loading all orders, but cap at 1000 for safety
     
     // Get user info from session
     const userResult = await client.query(
@@ -49,12 +49,32 @@ router.get('/', validatePagination, cacheMiddleware(30), async (req: Request, re
     
     // Optimized query with selective fields and proper joins
     let query = `
-      SELECT o.order_id, o.customer_id, o.order_source, o.total_amount, o.status, 
+      SELECT o.order_id, o.customer_id, o.order_source, o.total_amount, o.status,
              o.payment_status, o.payment_method, o.created_at, o.updated_at,
              c.name as customer_name, c.phone as customer_phone, c.email as customer_email,
              COALESCE(p.amount, 0.00) as paid_amount,
-             COUNT(*) OVER() as total_count
-      FROM oms.orders o 
+             COALESCE((
+               SELECT SUM(oi.total_price)
+               FROM oms.order_items oi
+               WHERE oi.order_id = o.order_id
+             ), 0.00) as display_amount,
+             COUNT(*) OVER() as total_count,
+             COALESCE((
+               SELECT JSON_AGG(
+                 JSON_BUILD_OBJECT(
+                   'product_id', oi.product_id,
+                   'product_name', pr.product_name,
+                   'quantity', oi.quantity,
+                   'price_per_unit', oi.price_per_unit,
+                   'total_price', oi.total_price,
+                   'sku', oi.sku
+                 )
+               )
+               FROM oms.order_items oi
+               LEFT JOIN oms.products pr ON oi.product_id = pr.product_id
+               WHERE oi.order_id = o.order_id
+             ), '[]'::json) as order_items
+      FROM oms.orders o
       LEFT JOIN oms.customers c ON o.customer_id = c.customer_id
       LEFT JOIN oms.order_payments p ON o.order_id = p.order_id
       WHERE o.merchant_id = $1
@@ -115,7 +135,8 @@ router.get('/', validatePagination, cacheMiddleware(30), async (req: Request, re
           order_id: result.rows[0].order_id,
           customer_name: result.rows[0].customer_name,
           status: result.rows[0].status,
-          total_amount: result.rows[0].total_amount
+          total_amount: result.rows[0].total_amount,
+          display_amount: result.rows[0].display_amount
         } : null
       });
     }
@@ -130,7 +151,7 @@ router.get('/', validatePagination, cacheMiddleware(30), async (req: Request, re
         totalPages: Math.ceil((result.rows[0]?.total_count || 0) / limitNum)
       }
     };
-    
+
     if (process.env.NODE_ENV === 'development') {
       (response as any).debug = {
         queryParams: { page, limit, status, channel, search },
@@ -140,10 +161,22 @@ router.get('/', validatePagination, cacheMiddleware(30), async (req: Request, re
         userIdType: typeof (req as any).session.userId,
         queryExecuted: query.replace(/\s+/g, ' '),
         params: params,
-        resultCount: result.rows.length
+        resultCount: result.rows.length,
+        sampleOrder: result.rows[0] ? {
+          order_id: result.rows[0].order_id,
+          display_amount: result.rows[0].display_amount,
+          total_amount: result.rows[0].total_amount,
+          customer_name: result.rows[0].customer_name,
+          paid_amount: result.rows[0].paid_amount
+        } : null
       };
     }
-    
+
+    // Add cache busting headers
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     res.json(response);
   } catch (error) {
     logger.error('Error fetching orders', {
@@ -185,7 +218,17 @@ router.post('/add-manual', validateQuantity, async (req: Request, res: Response)
     
     await client.query('BEGIN');
     
-    const { customerName, customerPhone, customerEmail, customerAddress, productName, quantity, unitPrice, orderSource, totalAmount = quantity * unitPrice } = req.body;
+    const { customerName, customerPhone, customerEmail, customerAddress, productName, quantity, unitPrice, orderSource } = req.body;
+
+    // Calculate the correct total amount as quantity * unitPrice
+    const calculatedTotalAmount = quantity * unitPrice;
+
+    logger.info('Manual order creation - input validation', {
+      quantity: quantity,
+      unitPrice: unitPrice,
+      calculatedTotal: calculatedTotalAmount,
+      note: 'total_amount will be set to quantity * unitPrice'
+    });
 
     // Create or find customer
     let customerId;
@@ -207,10 +250,16 @@ router.post('/add-manual', validateQuantity, async (req: Request, res: Response)
     // Create order
     const orderResult = await client.query(
       'INSERT INTO oms.orders (merchant_id, customer_id, order_source, total_amount, status) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-      [merchantId, customerId, orderSource, totalAmount, 'pending']
+      [merchantId, customerId, orderSource, calculatedTotalAmount, 'pending']
     );
     
     const order = orderResult.rows[0];
+    logger.info('Order created in database', {
+      orderId: order.order_id,
+      orderTotalAmount: order.total_amount,
+      expectedTotalAmount: calculatedTotalAmount,
+      match: order.total_amount === calculatedTotalAmount
+    });
     
     // Check if product exists in inventory
     const inventoryResult = await client.query(
@@ -225,18 +274,29 @@ router.post('/add-manual', validateQuantity, async (req: Request, res: Response)
     
     const productId = inventoryResult.rows[0].product_id;
     const availableStock = inventoryResult.rows[0].quantity_available;
-    const costPrice = inventoryResult.rows[0].cost_price || unitPrice;
+    const costPrice = inventoryResult.rows[0].cost_price || 0;
     
     if (availableStock < quantity) {
       await client.query('ROLLBACK');
       return res.status(400).json({ message: `Insufficient stock for "${productName}". Available: ${availableStock}, Required: ${quantity}` });
     }
     
-    // Create order item with cost_price from inventory
+    // Create order item with user-specified unitPrice (selling price), not inventory cost_price
+    const calculatedTotalPrice = quantity * unitPrice;
     await client.query(
       'INSERT INTO oms.order_items (order_id, product_id, sku, quantity, price_per_unit, total_price) VALUES ($1, $2, $3, $4, $5, $6)',
-      [order.order_id, productId, `SKU-${productId}`, quantity, costPrice, quantity * costPrice]
+      [order.order_id, productId, `SKU-${productId}`, quantity, unitPrice, calculatedTotalPrice]
     );
+    
+    logger.info('Order item created in database', {
+      orderId: order.order_id,
+      productId: productId,
+      quantity: quantity,
+      unitPrice: unitPrice,
+      calculatedTotalPrice: calculatedTotalPrice,
+      insertedTotalPrice: calculatedTotalPrice,
+      note: 'total_price now calculated as quantity * unitPrice'
+    });
     
     // Update inventory - deduct ordered quantity
     await client.query(
@@ -244,17 +304,76 @@ router.post('/add-manual', validateQuantity, async (req: Request, res: Response)
       [quantity, productId, merchantId]
     );
     
+    // Log initial order status to history table
+    await client.query(
+      'INSERT INTO oms.order_status_history (order_id, old_status, new_status, changed_by) VALUES ($1, $2, $3, $4)',
+      [order.order_id, null, 'pending', (req as any).session.userId]
+    );
     await client.query('COMMIT');
-    
+
     // Invalidate cache after creating order
-    invalidateCache('/api/orders');
-    
-    logger.info('Manual order created successfully', { orderId: order.order_id });
-    res.status(201).json(order);
+    invalidateUserCache((req as any).session.userId);
+
+    // Get the complete order data with customer info like the orders list API
+    const completeOrderResult = await client.query(`
+      SELECT o.order_id, o.customer_id, o.order_source, o.total_amount, o.status,
+             o.payment_status, o.payment_method, o.created_at, o.updated_at,
+             c.name as customer_name, c.phone as customer_phone, c.email as customer_email,
+             COALESCE((
+               SELECT SUM(oi.total_price)
+               FROM oms.order_items oi
+               WHERE oi.order_id = o.order_id
+             ), 0.00) as display_amount,
+             COALESCE((
+               SELECT JSON_AGG(
+                 JSON_BUILD_OBJECT(
+                   'product_id', oi.product_id,
+                   'product_name', pr.product_name,
+                   'quantity', oi.quantity,
+                   'price_per_unit', oi.price_per_unit,
+                   'total_price', oi.total_price,
+                   'sku', oi.sku
+                 )
+               )
+               FROM oms.order_items oi
+               LEFT JOIN oms.products pr ON oi.product_id = pr.product_id
+               WHERE oi.order_id = o.order_id
+             ), '[]'::json) as order_items
+      FROM oms.orders o
+      LEFT JOIN oms.customers c ON o.customer_id = c.customer_id
+      WHERE o.order_id = $1 AND o.merchant_id = $2
+    `, [order.order_id, merchantId]);
+
+    const completeOrder = completeOrderResult.rows[0];
+
+    // Send WebSocket notification for live updates
+    if (global.io) {
+      global.io.emit('orderCreated', {
+        type: 'orderCreated',
+        order: completeOrder,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    logger.info('Manual order created successfully', {
+      orderId: order.order_id,
+      customerName: completeOrder.customer_name,
+      displayAmount: completeOrder.display_amount,
+      orderItemsCount: completeOrder.order_items ? completeOrder.order_items.length : 0,
+      orderItems: completeOrder.order_items
+    });
+
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.status(201).json(completeOrder);
   } catch (error) {
     await client.query('ROLLBACK');
     logger.error('Error creating manual order', error instanceof Error ? error.message : String(error));
     res.status(500).json({ message: 'Failed to create order' });
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
   } finally {
     client.release();
   }
@@ -280,21 +399,32 @@ router.post('/', async (req: Request, res: Response) => {
     
     const { channel, items, totalAmount } = req.body;
 
+    // Calculate the correct total amount as sum of all items (quantity * unitPrice)
+    const orderTotalAmount = items.reduce((sum, item) => sum + (item.quantity * item.unitPrice), 0);
+
+    logger.info('Bulk order creation - total calculation', {
+      itemsCount: items.length,
+      items: items.map(item => ({ quantity: item.quantity, unitPrice: item.unitPrice, itemTotal: item.quantity * item.unitPrice })),
+      calculatedTotalAmount: orderTotalAmount,
+      providedTotalAmount: totalAmount
+    });
+
     // Insert order
     const orderResult = await client.query(`
       INSERT INTO oms.orders (merchant_id, order_source, total_amount, status)
       VALUES ($1, $2, $3, 'pending')
       RETURNING *
-    `, [merchantId, channel, totalAmount]);
+    `, [merchantId, channel, orderTotalAmount]);
 
     const order = orderResult.rows[0];
 
     // Insert order items
     for (const item of items) {
+      const calculatedTotalPrice = item.quantity * item.unitPrice;
       await client.query(`
         INSERT INTO oms.order_items (order_id, product_id, sku, quantity, price_per_unit, total_price)
         VALUES ($1, $2, $3, $4, $5, $6)
-      `, [order.order_id, item.productId, item.sku || 'SKU', item.quantity, item.unitPrice, item.totalPrice]);
+      `, [order.order_id, item.productId, item.sku || 'SKU', item.quantity, item.unitPrice, calculatedTotalPrice]);
 
       // Update inventory
       await client.query(`
@@ -304,13 +434,68 @@ router.post('/', async (req: Request, res: Response) => {
       `, [item.quantity, item.productId, merchantId]);
     }
 
+    // Log initial order status to history table
+    await client.query(
+      'INSERT INTO oms.order_status_history (order_id, old_status, new_status, changed_by) VALUES ($1, $2, $3, $4)',
+      [order.order_id, null, 'pending', (req as any).session.userId]
+    );
+
     await client.query('COMMIT');
-    
+
     // Invalidate cache after creating order
-    invalidateCache('/api/orders');
-    
-    logger.info('Order created successfully', { orderId: order.order_id });
-    res.status(201).json(order);
+    invalidateUserCache((req as any).session.userId);
+
+    // Get the complete order data with customer info like the orders list API
+    const completeOrderResult = await client.query(`
+      SELECT o.order_id, o.customer_id, o.order_source, o.total_amount, o.status,
+             o.payment_status, o.payment_method, o.created_at, o.updated_at,
+             c.name as customer_name, c.phone as customer_phone, c.email as customer_email,
+             COALESCE((
+               SELECT SUM(oi.total_price)
+               FROM oms.order_items oi
+               WHERE oi.order_id = o.order_id
+             ), 0.00) as display_amount,
+             COALESCE((
+               SELECT JSON_AGG(
+                 JSON_BUILD_OBJECT(
+                   'product_id', oi.product_id,
+                   'product_name', pr.product_name,
+                   'quantity', oi.quantity,
+                   'price_per_unit', oi.price_per_unit,
+                   'total_price', oi.total_price,
+                   'sku', oi.sku
+                 )
+               )
+               FROM oms.order_items oi
+               LEFT JOIN oms.products pr ON oi.product_id = pr.product_id
+               WHERE oi.order_id = o.order_id
+             ), '[]'::json) as order_items
+      FROM oms.orders o
+      LEFT JOIN oms.customers c ON o.customer_id = c.customer_id
+      WHERE o.order_id = $1 AND o.merchant_id = $2
+    `, [order.order_id, merchantId]);
+
+    const completeOrder = completeOrderResult.rows[0];
+
+    // Send WebSocket notification for live updates
+    if (global.io) {
+      global.io.emit('orderCreated', {
+        type: 'orderCreated',
+        order: completeOrder,
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    logger.info('Order created successfully', {
+      orderId: order.order_id,
+      customerName: completeOrder.customer_name,
+      displayAmount: completeOrder.display_amount
+    });
+
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.status(201).json(completeOrder);
   } catch (error) {
     await client.query('ROLLBACK');
     logger.error('Error creating order', error instanceof Error ? error.message : String(error));
@@ -365,15 +550,10 @@ router.post('/upload-csv', upload.single('file'), async (req: Request, res: Resp
               productName: row.product_name || row['Product Name'],
               quantity: parseInt(row.quantity || row['Quantity'], 10),
               unitPrice: parseFloat(row.unit_price || row['Unit Price']),
-              orderSource: row.order_source || row['Order Source'] || 'CSV',
-              totalAmount: parseFloat(row.total_amount || row['Total Amount']) || (parseInt(row.quantity || row['Quantity'], 10) * parseFloat(row.unit_price || row['Unit Price']))
+              orderSource: row.order_source || row['Order Source'] || 'CSV'
             };
-            
-            if (!order.customerName || !order.productName) {
-              errors.push(`Missing required fields in row: ${JSON.stringify(row)}`);
-              return;
-            }
-            
+
+            // Calculate the correct total amount as quantity * unitPrice
             order.totalAmount = order.quantity * order.unitPrice;
             orders.push(order);
           } catch (error) {
@@ -437,7 +617,7 @@ router.post('/upload-csv', upload.single('file'), async (req: Request, res: Resp
         
         const productId = inventoryResult.rows[0].product_id;
         const availableStock = inventoryResult.rows[0].quantity_available;
-        const costPrice = inventoryResult.rows[0].cost_price || orderData.unitPrice;
+        const costPrice = inventoryResult.rows[0].cost_price || 0;
         
         if (availableStock < orderData.quantity) {
           errors.push(`Insufficient stock for "${orderData.productName}". Available: ${availableStock}, Required: ${orderData.quantity}`);
@@ -446,16 +626,23 @@ router.post('/upload-csv', upload.single('file'), async (req: Request, res: Resp
         
         logger.info('Product found in inventory', { productId, availableStock, costPrice });
         
-        // Create order item with cost_price from inventory
+        // Create order item with user-specified unitPrice (selling price), not inventory cost_price
+        const calculatedTotalPrice = orderData.quantity * orderData.unitPrice;
         await client.query(
-          'INSERT INTO oms.order_items (order_id, product_id, sku, quantity, price_per_unit, total_price) VALUES ($1, $2, $3, $4, $5, $6)',
-          [order.order_id, productId, `SKU-${productId}`, orderData.quantity, costPrice, orderData.quantity * costPrice]
+          'INSERT INTO oms.order_items (order_id, product_id, sku, quantity, price_per_unit, total_price) VALUES ($1, $2, (SELECT sku FROM oms.products WHERE product_id = $3), $4, $5, $6)',
+          [order.order_id, productId, productId, orderData.quantity, orderData.unitPrice, calculatedTotalPrice]
         );
         
         // Update inventory - deduct ordered quantity
         await client.query(
           'UPDATE oms.inventory SET quantity_available = quantity_available - $1 WHERE product_id = $2 AND merchant_id = $3',
           [orderData.quantity, productId, merchantId]
+        );
+        
+        // Log initial order status to history table
+        await client.query(
+          'INSERT INTO oms.order_status_history (order_id, old_status, new_status, changed_by) VALUES ($1, $2, $3, $4)',
+          [order.order_id, null, 'pending', (req as any).session.userId]
         );
         
         logger.info('Created order item', { orderId: order.order_id, productId });
@@ -472,6 +659,9 @@ createdOrders.push(order as never);
       created: createdOrders.length, 
       errors: errors.length 
     });
+    
+    // Invalidate user cache after CSV upload to ensure fresh data
+    invalidateUserCache((req as any).session.userId);
     
     res.json({
       message: `Successfully processed ${createdOrders.length} orders`,
@@ -514,13 +704,14 @@ router.post('/create-sample', async (req: Request, res: Response) => {
     
     const customerId = customerResult.rows[0].customer_id;
     
-    // Create sample product
+    // Create sample product (database will auto-generate SKU)
     const productResult = await client.query(
-      'INSERT INTO oms.products (merchant_id, product_name, sku, category) VALUES ($1, $2, $3, $4) RETURNING product_id',
-      [merchantId, 'Sample Product', 'SKU-001', 'Electronics']
+      'INSERT INTO oms.products (merchant_id, product_name, category) VALUES ($1, $2, $3) RETURNING product_id, sku',
+      [merchantId, 'Sample Product', 'Electronics']
     );
     
     const productId = productResult.rows[0].product_id;
+    const sampleSku = productResult.rows[0].sku; // Fetch auto-generated SKU from database
     
     // Create sample inventory
     await client.query(
@@ -537,9 +728,10 @@ router.post('/create-sample', async (req: Request, res: Response) => {
     const orderId = orderResult.rows[0].order_id;
     
     // Create order item
+    const sampleTotalPrice = 1 * 99.99; // quantity * unitPrice
     await client.query(
       'INSERT INTO oms.order_items (order_id, product_id, sku, quantity, price_per_unit, total_price) VALUES ($1, $2, $3, $4, $5, $6)',
-      [orderId, productId, 'SKU-001', 1, 99.99, 99.99]
+      [orderId, productId, sampleSku, 1, 99.99, sampleTotalPrice]
     );
     
     await client.query('COMMIT');
@@ -604,82 +796,270 @@ if (process.env.NODE_ENV === 'development') {
   });
 }
 
-// Update payment status
-router.patch('/:id/payment', async (req: Request, res: Response) => {
+// Update order item prices
+router.patch('/:id/price', async (req: Request, res: Response) => {
   const client = await pool.connect();
   try {
     const { id } = req.params;
-    const { status, paymentMethod, amount } = req.body;
-    
+    const { pricePerUnit } = req.body;
+
+    if (pricePerUnit === undefined || pricePerUnit < 0) {
+      return res.status(400).json({ message: 'Valid price_per_unit is required and must be non-negative' });
+    }
+
     // Get user info from session
     const userResult = await client.query(
       'SELECT merchant_id, role FROM oms.users WHERE user_id = $1',
       [(req as any).session.userId]
     );
-    
+
     if (userResult.rows.length === 0) {
       return res.status(401).json({ message: 'User not found' });
     }
-    
-    const { merchant_id: merchantId } = userResult.rows[0];
-    
-    // Validate payment status
-    const validPaymentStatuses = ['pending', 'paid', 'failed', 'refunded'];
-    if (!validPaymentStatuses.includes(status)) {
-      return res.status(400).json({ message: `Invalid payment status. Must be one of: ${validPaymentStatuses.join(', ')}` });
+
+    const { merchant_id: merchantId, role } = userResult.rows[0];
+
+    // Only admins can update prices
+    if (role !== 'admin') {
+      return res.status(403).json({ message: 'Only admins can update order prices' });
     }
-    
-    // Validate payment method if provided
-    if (paymentMethod && !Object.values(PAYMENT_METHODS).includes(paymentMethod)) {
-      return res.status(400).json({ message: `Invalid payment method. Must be one of: ${Object.values(PAYMENT_METHODS).join(', ')}` });
-    }
-    
+
     await client.query('BEGIN');
-    
+
     // Check if order exists and belongs to merchant
     const orderResult = await client.query(
       'SELECT order_id, total_amount FROM oms.orders WHERE order_id = $1 AND merchant_id = $2',
       [id, merchantId]
     );
-    
+
     if (orderResult.rows.length === 0) {
       await client.query('ROLLBACK');
       return res.status(404).json({ message: 'Order not found' });
     }
-    
+
+    const originalOrderAmount = orderResult.rows[0].total_amount;
+
+    logger.info('Updating order item prices', {
+      orderId: id,
+      newPricePerUnit: pricePerUnit,
+      originalOrderAmount: originalOrderAmount
+    });
+
+    // Update all order items with new price_per_unit and recalculate totals
+    await client.query(
+      'UPDATE oms.order_items SET price_per_unit = $1, total_price = (quantity::numeric * $1::numeric) WHERE order_id = $2',
+      [pricePerUnit, id]
+    );
+
+    // Recalculate order total_amount based on updated order items
+    const totalResult = await client.query(
+      'SELECT COALESCE(SUM(total_price), 0) as new_total FROM oms.order_items WHERE order_id = $1',
+      [id]
+    );
+
+    const newTotalAmount = totalResult.rows[0].new_total;
+
+    // Update the order total_amount
+    await client.query(
+      'UPDATE oms.orders SET total_amount = $1, updated_at = CURRENT_TIMESTAMP WHERE order_id = $2 AND merchant_id = $3',
+      [newTotalAmount, id, merchantId]
+    );
+
+    await client.query('COMMIT');
+
+    logger.info('Order prices updated successfully', {
+      orderId: id,
+      newPricePerUnit: pricePerUnit,
+      originalOrderAmount: originalOrderAmount,
+      newTotalAmount: newTotalAmount,
+      note: 'total_price and total_amount recalculated based on new unit price'
+    });
+
+    // Invalidate cache after price update
+    invalidateUserCache((req as any).session.userId);
+
+    res.json({
+      message: 'Order prices updated successfully',
+      orderId: id,
+      newPricePerUnit: pricePerUnit,
+      originalTotalAmount: originalOrderAmount,
+      newTotalAmount: newTotalAmount,
+      note: 'total_price and total_amount recalculated based on new unit price'
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    logger.error('Error updating order prices', error instanceof Error ? error.message : String(error));
+    res.status(500).json({ message: 'Failed to update order prices' });
+  } finally {
+    client.release();
+  }
+});
+
+// Update payment status
+router.patch('/:id/payment', async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+    const orderId = parseInt(id, 10); // Ensure it's a number
+    console.log('🔍 Payment update request for order ID:', orderId, 'type:', typeof orderId);
+
+    const { status, paymentMethod, amount, pricePerUnit } = req.body;
+
+    // Get user info from session
+    const userResult = await client.query(
+      'SELECT merchant_id, role FROM oms.users WHERE user_id = $1',
+      [(req as any).session.userId]
+    );
+
+    if (userResult.rows.length === 0) {
+      return res.status(401).json({ message: 'User not found' });
+    }
+
+    const { merchant_id: merchantId } = userResult.rows[0];
+
+    // Validate payment status
+    const validPaymentStatuses = ['pending', 'paid', 'failed', 'refunded'];
+    if (!validPaymentStatuses.includes(status)) {
+      return res.status(400).json({ message: `Invalid payment status. Must be one of: ${validPaymentStatuses.join(', ')}` });
+    }
+
+    // Validate payment method if provided
+    if (paymentMethod && !Object.values(PAYMENT_METHODS).includes(paymentMethod)) {
+      return res.status(400).json({ message: `Invalid payment method. Must be one of: ${Object.values(PAYMENT_METHODS).join(', ')}` });
+    }
+
+    await client.query('BEGIN');
+
+    // Check if order exists and belongs to merchant
+    const orderResult = await client.query(
+      'SELECT order_id, total_amount FROM oms.orders WHERE order_id = $1 AND merchant_id = $2',
+      [orderId, merchantId]
+    );
+
+    if (orderResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ message: 'Order not found' });
+    }
+
     const orderAmount = orderResult.rows[0].total_amount;
     const paymentAmount = amount || orderAmount;
-    
+    let newTotalAmount = orderAmount; // Default to original amount
+
+    logger.info('Payment update - price_per_unit validation', {
+      orderId: orderId,
+      originalOrderAmount: orderAmount,
+      requestedPaymentAmount: amount,
+      finalPaymentAmount: paymentAmount,
+      pricePerUnitRequested: pricePerUnit,
+      amountsMatch: orderAmount === paymentAmount,
+      note: 'price_per_unit changes will be applied to order items when marking as paid'
+    });
+
+    // Update price_per_unit for order items if provided and status is paid
+    if (pricePerUnit !== undefined && status === 'paid') {
+      logger.info('Updating price_per_unit for order items during payment', {
+        orderId: orderId,
+        newPricePerUnit: pricePerUnit
+      });
+
+      // Update all order items with new price_per_unit and recalculate total_price
+      await client.query(
+        'UPDATE oms.order_items SET price_per_unit = $1, total_price = (quantity::numeric * $1::numeric) WHERE order_id = $2',
+        [pricePerUnit, orderId]
+      );
+
+      // Recalculate order total_amount based on updated order items
+      const totalResult = await client.query(
+        'SELECT COALESCE(SUM(total_price), 0) as new_total FROM oms.order_items WHERE order_id = $1',
+        [orderId]
+      );
+
+      newTotalAmount = totalResult.rows[0].new_total;
+
+      // Update the order total_amount
+      await client.query(
+        'UPDATE oms.orders SET total_amount = $1, updated_at = CURRENT_TIMESTAMP WHERE order_id = $2 AND merchant_id = $3',
+        [newTotalAmount, orderId, merchantId]
+      );
+
+      logger.info('Order items price_per_unit and totals updated during payment', {
+        orderId: orderId,
+        newPricePerUnit: pricePerUnit,
+        newTotalAmount: newTotalAmount,
+        note: 'total_price and total_amount recalculated based on new unit price'
+      });
+    }
+
     // Check if payment record exists
     const existingPayment = await client.query(
       'SELECT payment_id FROM oms.order_payments WHERE order_id = $1',
-      [id]
+      [orderId]
     );
-    
+
     if (existingPayment.rows.length > 0) {
       // Update existing payment
       await client.query(
         'UPDATE oms.order_payments SET status = $1, payment_method = $2, amount = $3, payment_date = CURRENT_TIMESTAMP WHERE order_id = $4',
-        [status, paymentMethod || 'cash', paymentAmount, id]
+        [status, paymentMethod || 'cash', paymentAmount, orderId]
       );
     } else {
       // Create new payment record
       await client.query(
         'INSERT INTO oms.order_payments (order_id, status, payment_method, amount, payment_date) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)',
-        [id, status, paymentMethod || 'cash', paymentAmount]
+        [orderId, status, paymentMethod || 'cash', paymentAmount]
       );
     }
-    
-    // Update orders table payment_status, total_amount, and payment_method
-    await client.query(
-      'UPDATE oms.orders SET payment_status = $1, total_amount = $2, payment_method = $3, updated_at = CURRENT_TIMESTAMP WHERE order_id = $4 AND merchant_id = $5',
-      [status, paymentAmount, paymentMethod || 'cash', id, merchantId]
-    );
-    
+
+    // Update orders table payment_status, payment_method, and total_amount when paid
+    if (status === 'paid') {
+      // Keep the original total_amount, only update payment status and method
+      await client.query(
+        'UPDATE oms.orders SET payment_status = $1, payment_method = $2, updated_at = CURRENT_TIMESTAMP WHERE order_id = $3 AND merchant_id = $4',
+        [status, paymentMethod || 'cash', orderId, merchantId]
+      );
+
+      logger.info('Payment marked as paid - totals updated based on new unit price', {
+        orderId: orderId,
+        originalOrderAmount: orderAmount,
+        paymentAmount: paymentAmount,
+        newTotalAmount: newTotalAmount,
+        totalAmountUpdated: true,
+        pricePerUnitChanged: pricePerUnit !== undefined,
+        newPricePerUnit: pricePerUnit
+      });
+    } else {
+      // For non-paid statuses, only update payment_status and payment_method
+      await client.query(
+        'UPDATE oms.orders SET payment_status = $1, payment_method = $2, updated_at = CURRENT_TIMESTAMP WHERE order_id = $3 AND merchant_id = $4',
+        [status, paymentMethod || 'cash', orderId, merchantId]
+      );
+    }
+
     await client.query('COMMIT');
+
+    logger.info('Payment status updated', {
+      orderId: orderId,
+      status,
+      paymentMethod,
+      amount: paymentAmount,
+      totalAmountUpdated: newTotalAmount !== orderAmount,
+      originalTotalAmount: orderAmount,
+      finalTotalAmount: newTotalAmount,
+      pricePerUnitChanged: pricePerUnit !== undefined,
+      newPricePerUnit: pricePerUnit
+    });
     
-    logger.info('Payment status updated', { orderId: id, status, paymentMethod, amount: paymentAmount });
-    res.json({ message: 'Payment status updated successfully' });
+    // Invalidate cache after payment status update
+    invalidateUserCache((req as any).session.userId);
+
+    res.json({
+      message: 'Payment status updated successfully',
+      orderId: orderId,
+      newTotalAmount: newTotalAmount,
+      originalTotalAmount: orderAmount,
+      pricePerUnitChanged: pricePerUnit !== undefined,
+      newPricePerUnit: pricePerUnit
+    });
   } catch (error) {
     await client.query('ROLLBACK');
     logger.error('Error updating payment status', error instanceof Error ? error.message : String(error));
@@ -741,6 +1121,10 @@ router.post('/assign', async (req: Request, res: Response) => {
     await client.query('COMMIT');
     
     logger.info('Order assigned to user', { orderId, userId, assignedBy: (req as any).session.userId });
+    
+    // Invalidate cache after order assignment
+    invalidateUserCache((req as any).session.userId);
+    
     res.json({ message: 'Order assigned successfully' });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -806,7 +1190,7 @@ router.patch('/:id/status', async (req: Request, res: Response) => {
     await client.query('COMMIT');
     
     // Invalidate cache after status update
-    invalidateCache('/api/orders');
+    invalidateUserCache((req as any).session.userId);
     
     logger.info('Order status updated by admin', { orderId: id, status, userId: (req as any).session.userId });
     res.json({ message: 'Order status updated successfully' });

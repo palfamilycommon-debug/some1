@@ -1,5 +1,4 @@
 import { useState, useEffect } from "react";
-import { useWebSocket } from '../context/WebSocketContext';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import FileUpload from '../components/FileUpload';
@@ -23,11 +22,20 @@ interface Order {
   date: string;
   paymentStatus?: string;
   user_id?: number;
+  order_items?: Array<{
+    product_id: number;
+    product_name: string;
+    quantity: number;
+    price_per_unit: number;
+    total_price: number;
+    sku: string;
+  }>;
 }
 
 export default function Orders() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
+  const [totalOrders, setTotalOrders] = useState(0);
   const [filterType, setFilterType] = useState<'all' | 'pending' | 'assigned' | 'confirmed' | 'shipped' | 'delivered' | 'cancelled'>('all');
   const [sortKey, setSortKey] = useState<keyof Order>('orderId');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
@@ -42,9 +50,11 @@ export default function Orders() {
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [selectedPaymentOrder, setSelectedPaymentOrder] = useState<Order | null>(null);
   const [paymentData, setPaymentData] = useState({
-    amount: 0,
+    pricePerUnit: 0,
     paymentMethod: 'cash'
   });
+  const [isUpdatingPayment, setIsUpdatingPayment] = useState(false);
+  const [updatingOrderId, setUpdatingOrderId] = useState<number | null>(null);
   const [showAddOrderModal, setShowAddOrderModal] = useState(false);
   const [newOrder, setNewOrder] = useState({
     customerName: '',
@@ -56,116 +66,199 @@ export default function Orders() {
     unitPrice: 0,
     orderSource: 'Manual'
   });
+  const [formErrors, setFormErrors] = useState({
+    customerName: '',
+    customerPhone: '',
+    customerEmail: '',
+    productName: ''
+  });
 
-  const { lastMessage } = useWebSocket();
   const { user } = useAuth();
   useTheme();
   const userRole = user?.role || 'admin';
 
+  // Phone number validation for Indian phone numbers
+  const validatePhoneNumber = (phone: string): boolean => {
+    // Remove all non-digit characters
+    const digitsOnly = phone.replace(/\D/g, '');
+
+    // Indian phone number patterns:
+    // 10 digits: 9876543210
+    // 11 digits with country code: 919876543210
+    // 12 digits with +91: +919876543210
+    // 13 digits with country code: 919876543210 (with extra digit)
+    const phoneRegex = /^(?:\+?91)?[6-9]\d{9}$/;
+
+    return phoneRegex.test(digitsOnly) && digitsOnly.length >= 10 && digitsOnly.length <= 13;
+  };
+
+  const validateEmail = (email: string): boolean => {
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    return emailRegex.test(email);
+  };
+
+  const validateForm = (): boolean => {
+    const errors = {
+      customerName: '',
+      customerPhone: '',
+      customerEmail: '',
+      productName: ''
+    };
+
+    let isValid = true;
+
+    // Validate customer name
+    if (!newOrder.customerName.trim()) {
+      errors.customerName = 'Customer name is required';
+      isValid = false;
+    }
+
+    // Validate phone number
+    if (!newOrder.customerPhone.trim()) {
+      errors.customerPhone = 'Phone number is required';
+      isValid = false;
+    } else if (!validatePhoneNumber(newOrder.customerPhone)) {
+      errors.customerPhone = 'Please enter a valid Indian phone number (10-13 digits)';
+      isValid = false;
+    }
+
+    // Validate email if provided
+    if (newOrder.customerEmail.trim() && !validateEmail(newOrder.customerEmail)) {
+      errors.customerEmail = 'Please enter a valid email address';
+      isValid = false;
+    }
+
+    // Validate product name
+    if (!newOrder.productName.trim()) {
+      errors.productName = 'Product name is required';
+      isValid = false;
+    }
+
+    setFormErrors(errors);
+    return isValid;
+  };
+
+  const handlePhoneChange = (value: string) => {
+    setNewOrder({...newOrder, customerPhone: value});
+
+    // Real-time validation
+    if (value.trim() && !validatePhoneNumber(value)) {
+      setFormErrors({...formErrors, customerPhone: 'Please enter a valid Indian phone number (10-13 digits)'});
+    } else {
+      setFormErrors({...formErrors, customerPhone: ''});
+    }
+  };
+
+  const handleEmailChange = (value: string) => {
+    setNewOrder({...newOrder, customerEmail: value});
+
+    // Real-time validation
+    if (value.trim() && !validateEmail(value)) {
+      setFormErrors({...formErrors, customerEmail: 'Please enter a valid email address'});
+    } else {
+      setFormErrors({...formErrors, customerEmail: ''});
+    }
+  };
+
   useEffect(() => {
     loadEmployees();
     loadOrders();
+    loadTotalOrders();
   }, [userRole]);
 
+  const loadTotalOrders = async () => {
+    try {
+      const response = await fetch('/api/orders?limit=1&page=1', {
+        credentials: 'include'
+      });
 
+      if (response.ok) {
+        const data = await response.json();
+        if (data.pagination && data.pagination.total) {
+          setTotalOrders(data.pagination.total);
+        }
+      }
+    } catch (error) {
+      console.error('Failed to load total orders count');
+    }
+  };
 
   const loadOrders = async () => {
     try {
-      console.log('Loading orders for user role:', userRole);
-      const response = await fetch('/api/orders', {
+      const response = await fetch('/api/orders?limit=1000&page=1', {
         credentials: 'include'
       });
-      
-      console.log('Orders API response status:', response.status);
-      
+
       if (response.ok) {
         const data = await response.json();
-        console.log('Orders API response data:', data);
-        
+
         if (data.orders && Array.isArray(data.orders)) {
           const formattedOrders = data.orders.map((order: any) => ({
             id: order.order_id.toString(),
             orderId: `ORD${order.order_id}`,
             customerId: `CUS${order.customer_id}`,
             customerName: order.customer_name || 'Unknown',
-            amount: parseFloat(order.total_amount) || 0,
+            amount: parseFloat(order.display_amount) || 0,
             status: order.status || 'pending',
             date: new Date(order.order_date || order.created_at).toISOString().split('T')[0],
             channel: order.order_source || 'Unknown',
             type: 'Standard',
             customer: order.customer_name || 'Unknown',
             paymentStatus: order.payment_status || 'pending',
-            user_id: order.user_id
+            user_id: order.user_id,
+            order_items: order.order_items || []
           }));
-          console.log('Formatted orders:', formattedOrders);
           setOrders(formattedOrders);
+
+          // Update total count from pagination data
+          if (data.pagination && data.pagination.total) {
+            setTotalOrders(data.pagination.total);
+          }
         } else {
-          console.log('No orders array in response or empty array');
           setOrders([]);
         }
       } else {
-        console.error('Orders API failed with status:', response.status);
-        const errorText = await response.text();
-        console.error('Error response:', errorText);
-        setOrders([]);
+        await response.text();
       }
     } catch (error) {
-      console.error('Failed to load orders:', error);
       setOrders([]);
     } finally {
       setLoading(false);
     }
   };
 
-  useEffect(() => {
-    if (lastMessage) {
-      try {
-        const update = JSON.parse(lastMessage);
-        if (update.type === 'orderStatusUpdate' && update.orderId && update.newStatus) {
-          setOrders(prevOrders =>
-            prevOrders.map(order =>
-              order.orderId === update.orderId ? { ...order, status: update.newStatus } : order
-            )
-          );
-          logActivity("Order status updated via WebSocket", { orderId: update.orderId, newStatus: update.newStatus });
-        }
-      } catch (error) {
-        console.error("Failed to parse WebSocket message:", error);
-      }
-    }
-  }, [lastMessage]);
-
   const handleFileUpload = async (file: File) => {
     console.log('File uploaded:', file.name);
-    
+
     const formData = new FormData();
     formData.append('file', file);
-    
+
     try {
       const response = await fetch('/api/orders/upload-csv', {
         method: 'POST',
         credentials: 'include',
         body: formData
       });
-      
+
       const result = await response.json();
-      
+
       if (response.ok) {
+        // Reload orders since CSV upload affects multiple orders
+        await loadOrders();
+        await loadTotalOrders();
         alert(`${result.message}\n\nCreated: ${result.created} orders\nErrors: ${result.errors}`);
-        // Reload orders from database
-        loadOrders();
       } else {
         alert(`Upload failed: ${result.message}`);
       }
     } catch (error) {
       alert('Upload failed: Network error');
     }
-    
+
     logActivity("File uploaded", { fileName: file.name, fileSize: file.size });
   };
 
   const handleDownloadCSV = () => {
-    const csvHeaders = ['Order ID', 'Customer ID', 'Customer Name', 'Channel', 'Status', 'Payment Status', 'Amount', 'Date'];
+    const csvHeaders = ['Order ID', 'Customer ID', 'Customer Name', 'Channel', 'Status', 'Payment Status', 'Unit Price', 'Amount', 'Date'];
     const csvData = filteredOrders.map(order => [
       order.orderId,
       order.customerId,
@@ -173,14 +266,17 @@ export default function Orders() {
       order.channel,
       order.status,
       order.paymentStatus || 'pending',
+      order.order_items && order.order_items.length > 0
+        ? order.order_items.map(item => `${formatCurrency(item.price_per_unit)} (${item.quantity}x)`).join('; ')
+        : 'N/A',
       order.amount,
       order.date
     ]);
-    
+
     const csvContent = [csvHeaders, ...csvData]
       .map(row => row.map(field => `"${field}"`).join(','))
       .join('\n');
-    
+
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const link = document.createElement('a');
     const url = URL.createObjectURL(blob);
@@ -190,12 +286,12 @@ export default function Orders() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    
+
     logActivity("Orders CSV downloaded", { recordCount: filteredOrders.length });
   };
 
   const handleDownloadExcel = () => {
-    const headers = ['Order ID', 'Customer ID', 'Customer Name', 'Channel', 'Status', 'Payment Status', 'Amount', 'Date'];
+    const headers = ['Order ID', 'Customer ID', 'Customer Name', 'Channel', 'Status', 'Payment Status', 'Unit Price', 'Amount', 'Date'];
     const data = filteredOrders.map(order => [
       order.orderId,
       order.customerId,
@@ -203,15 +299,18 @@ export default function Orders() {
       order.channel,
       order.status,
       order.paymentStatus || 'pending',
+      order.order_items && order.order_items.length > 0
+        ? order.order_items.map(item => `${formatCurrency(item.price_per_unit)} (${item.quantity}x)`).join('; ')
+        : 'N/A',
       order.amount,
       order.date
     ]);
-    
+
     const ws = XLSX.utils.aoa_to_sheet([headers, ...data]);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Orders');
     XLSX.writeFile(wb, `orders_${new Date().toISOString().split('T')[0]}.xlsx`);
-    
+
     logActivity("Orders Excel downloaded", { recordCount: filteredOrders.length });
   };
 
@@ -221,8 +320,8 @@ export default function Orders() {
     doc.text('Orders Report', 14, 15);
     doc.setFontSize(10);
     doc.text(`Generated on: ${new Date().toLocaleDateString()}`, 14, 25);
-    
-    const headers = [['Order ID', 'Customer ID', 'Customer Name', 'Channel', 'Status', 'Payment Status', 'Amount', 'Date']];
+
+    const headers = [['Order ID', 'Customer ID', 'Customer Name', 'Channel', 'Status', 'Payment Status', 'Unit Price', 'Amount', 'Date']];
     const data = filteredOrders.map(order => [
       order.orderId,
       order.customerId,
@@ -230,10 +329,13 @@ export default function Orders() {
       order.channel,
       order.status,
       order.paymentStatus || 'pending',
+      order.order_items && order.order_items.length > 0
+        ? order.order_items.map(item => `${formatCurrency(item.price_per_unit)} (${item.quantity}x)`).join('; ')
+        : 'N/A',
       formatCurrency(order.amount),
       order.date
     ]);
-    
+
     autoTable(doc, {
       head: headers,
       body: data,
@@ -241,9 +343,9 @@ export default function Orders() {
       styles: { fontSize: 8 },
       headStyles: { fillColor: [66, 139, 202] }
     });
-    
+
     doc.save(`orders_${new Date().toISOString().split('T')[0]}.pdf`);
-    
+
     logActivity("Orders PDF downloaded", { recordCount: filteredOrders.length });
   };
 
@@ -306,7 +408,7 @@ export default function Orders() {
 
   const submitAssignment = async () => {
     if (!selectedOrder || !assignmentData.userId) return;
-    
+
     try {
       const response = await fetch('/api/orders/assign', {
         method: 'POST',
@@ -320,13 +422,20 @@ export default function Orders() {
           deliveryNotes: assignmentData.deliveryNotes
         })
       });
-      
+
       if (response.ok) {
+        // Update local state directly instead of reloading all orders
+        setOrders(prevOrders =>
+          prevOrders.map(order =>
+            order.id === selectedOrder.id
+              ? { ...order, user_id: parseInt(assignmentData.userId), status: 'assigned' }
+              : order
+          )
+        );
         alert('Order assigned successfully!');
         setShowAssignModal(false);
         setAssignmentData({ userId: '', deliveryNotes: '' });
         setSelectedOrder(null);
-        loadOrders(); // Refresh orders
       } else {
         alert('Failed to assign order');
       }
@@ -367,7 +476,11 @@ export default function Orders() {
     }
   };
 
-  const handlePaymentUpdate = async (orderId: string, paymentStatus: string, paymentMethod: string = 'cash', amount?: number) => {
+  const handlePaymentUpdate = async (orderId: number, paymentStatus: string, paymentMethod: string = 'cash', amount?: number, pricePerUnit?: number) => {
+    console.log('🔄 Starting payment update for order:', orderId, { paymentStatus, paymentMethod, pricePerUnit });
+
+    setUpdatingOrderId(orderId);
+
     try {
       const response = await fetch(`/api/orders/${orderId}/payment`, {
         method: 'PATCH',
@@ -375,53 +488,124 @@ export default function Orders() {
           'Content-Type': 'application/json'
         },
         credentials: 'include',
-        body: JSON.stringify({ 
-          status: paymentStatus, 
+        body: JSON.stringify({
+          status: paymentStatus,
           paymentMethod: paymentMethod,
-          amount: amount
+          amount: amount, // Keep for payment record
+          pricePerUnit: pricePerUnit // New parameter for updating price_per_unit
         })
       });
-      
+
+      console.log('📡 API Response status:', response.status);
+
       if (response.ok) {
-        alert(`Payment marked as ${paymentStatus}`);
-        loadOrders(); // Refresh to show updated payment status
+        const responseData = await response.json();
+        console.log('✅ API Response data:', responseData);
+
+        // Update local state with both payment status and price_per_unit if provided
+        setOrders(prevOrders => {
+          console.log('🔄 Updating orders state, current orders count:', prevOrders.length);
+
+          const updatedOrders = prevOrders.map(order => {
+            if (order.id === orderId.toString()) {
+              console.log('🎯 Found matching order:', order.id, 'current amount:', order.amount);
+
+              const updatedOrder = {
+                ...order,
+                paymentStatus: paymentStatus,
+                ...(pricePerUnit !== undefined && {
+                  order_items: order.order_items?.map(item => ({
+                    ...item,
+                    price_per_unit: pricePerUnit
+                  }))
+                }),
+                ...(responseData.newTotalAmount !== undefined && {
+                  amount: responseData.newTotalAmount
+                })
+              };
+
+              console.log('✨ Updated order amount:', order.amount, '→', updatedOrder.amount);
+              return updatedOrder;
+            }
+            return order;
+          });
+
+          console.log('✅ State update complete, new orders count:', updatedOrders.length);
+          return updatedOrders;
+        });
+
+        console.log('🎉 Payment update completed successfully');
       } else {
         const errorData = await response.json();
+        console.error('❌ API Error:', errorData);
         alert(`Failed to update payment: ${errorData.message}`);
       }
     } catch (error) {
+      console.error('💥 Network error:', error);
       alert('Failed to update payment status');
+    } finally {
+      setUpdatingOrderId(null);
     }
   };
   
   const handlePaymentClick = (order: Order, status: string) => {
     if (status === 'paid') {
       setSelectedPaymentOrder(order);
-      setPaymentData({ amount: order.amount, paymentMethod: 'cash' });
+      // Get current price_per_unit from order items
+      const currentPricePerUnit = order.order_items && order.order_items.length > 0
+        ? order.order_items[0].price_per_unit
+        : 0;
+      setPaymentData({ pricePerUnit: currentPricePerUnit, paymentMethod: 'cash' });
       setShowPaymentModal(true);
     } else {
-      handlePaymentUpdate(order.id, status);
+      handlePaymentUpdate(parseInt(order.id, 10), status);
     }
   };
   
   const submitPayment = async () => {
-    if (!selectedPaymentOrder) return;
-    
-    await handlePaymentUpdate(
-      selectedPaymentOrder.id, 
-      'paid', 
-      paymentData.paymentMethod, 
-      paymentData.amount
-    );
-    
-    setShowPaymentModal(false);
-    setSelectedPaymentOrder(null);
-    setPaymentData({ amount: 0, paymentMethod: 'cash' });
+    if (!selectedPaymentOrder) {
+      console.log('❌ No selected payment order');
+      return;
+    }
+
+    console.log('🎯 Selected payment order:', selectedPaymentOrder.id, 'amount:', selectedPaymentOrder.amount);
+
+    setIsUpdatingPayment(true);
+
+    try {
+      await handlePaymentUpdate(
+        parseInt(selectedPaymentOrder.id, 10), // Convert to number
+        'paid',
+        paymentData.paymentMethod,
+        undefined, // amount parameter (not used anymore)
+        paymentData.pricePerUnit // pricePerUnit parameter
+      );
+
+      console.log('⏰ Waiting before closing modal...');
+
+      // Small delay to let user see the updated values before closing modal
+      setTimeout(() => {
+        console.log('🔒 Closing payment modal');
+        setShowPaymentModal(false);
+        setSelectedPaymentOrder(null);
+        setPaymentData({ pricePerUnit: 0, paymentMethod: 'cash' });
+        setIsUpdatingPayment(false);
+      }, 800); // 800ms delay to show updated values
+
+    } catch (error) {
+      console.error('💥 Payment update failed:', error);
+      setIsUpdatingPayment(false);
+      // Error handling is already done in handlePaymentUpdate
+    }
   };
 
   const handleAddOrder = async () => {
+    // Validate form before submission
+    if (!validateForm()) {
+      return;
+    }
+
     try {
-      console.log('Sending order data:', newOrder);
       const response = await fetch('/api/orders/add-manual', {
         method: 'POST',
         headers: {
@@ -430,11 +614,40 @@ export default function Orders() {
         credentials: 'include',
         body: JSON.stringify(newOrder)
       });
-      
-      console.log('Response status:', response.status);
-      
+
       if (response.ok) {
-        alert('Order added successfully!');
+        const addedOrder = await response.json();
+
+        // Add the new order to local state instead of reloading all orders
+        const formattedOrder = {
+          id: addedOrder.order_id.toString(),
+          orderId: `ORD${addedOrder.order_id}`,
+          customerId: `CUS${addedOrder.customer_id}`,
+          customerName: addedOrder.customer_name || 'Unknown',
+          amount: parseFloat(addedOrder.display_amount) || 0,
+          status: addedOrder.status || 'pending',
+          date: new Date(addedOrder.order_date || addedOrder.created_at).toISOString().split('T')[0],
+          channel: addedOrder.order_source || 'Unknown',
+          type: 'Standard',
+          customer: addedOrder.customer_name || 'Unknown',
+          paymentStatus: addedOrder.payment_status || 'pending',
+          user_id: addedOrder.user_id,
+          order_items: addedOrder.order_items || [
+            // Fallback: construct from available data if backend doesn't provide order_items
+            {
+              product_id: 0,
+              product_name: newOrder.productName,
+              quantity: newOrder.quantity,
+              price_per_unit: newOrder.unitPrice,
+              total_price: newOrder.quantity * newOrder.unitPrice,
+              sku: 'SKU'
+            }
+          ]
+        };
+
+        setOrders(prevOrders => [formattedOrder, ...prevOrders]);
+
+        // Close modal first, then show success message
         setShowAddOrderModal(false);
         setNewOrder({
           customerName: '',
@@ -446,10 +659,24 @@ export default function Orders() {
           unitPrice: 0,
           orderSource: 'Manual'
         });
-        loadOrders();
+
+        // Clear form errors
+        setFormErrors({
+          customerName: '',
+          customerPhone: '',
+          customerEmail: '',
+          productName: ''
+        });
+
+        // Refresh total orders count
+        await loadTotalOrders();
+
+        // Show success message after modal is closed
+        setTimeout(() => {
+          alert(`Order added successfully!\n\nOrder ID: ${formattedOrder.orderId}\nCustomer: ${formattedOrder.customerName}\nProduct: ${newOrder.productName}\nTotal: ${formatCurrency(formattedOrder.amount)}`);
+        }, 100);
       } else {
         const errorData = await response.json();
-        console.log('Error response:', errorData);
         if (response.status === 401) {
           alert('Session expired. Please log in again.');
           window.location.href = '/login';
@@ -458,7 +685,6 @@ export default function Orders() {
         }
       }
     } catch (error) {
-      console.error('Network error:', error);
       alert('Failed to add order: Network error');
     }
   };
@@ -480,9 +706,18 @@ export default function Orders() {
 
   return (
     <div className="p-4 sm:p-6 md:p-8 min-h-screen bg-light-pink dark:bg-gray-900 text-gray-900 dark:text-white">
-      <h1 className="text-2xl sm:text-3xl font-bold mb-6 text-gray-900 dark:text-white">Orders</h1>
+      <div className="flex justify-between items-center mb-6">
+        <h1 className="text-2xl sm:text-3xl font-bold text-gray-900 dark:text-white">Orders</h1>
+        <div className="bg-light-pink-100 dark:bg-gray-800 p-4 rounded-lg shadow-md">
+          <h3 className="text-sm font-medium text-gray-500 dark:text-gray-400">Total Orders</h3>
+          <p className="text-2xl font-bold text-blue-600 dark:text-blue-400">
+            {totalOrders.toLocaleString()}
+          </p>
+        </div>
+      </div>
 
-      <div className="flex flex-col sm:flex-row justify-between items-center mb-6 space-y-4 sm:space-y-0 sm:space-x-4">
+      <div className="flex flex-col sm:flex-row justify-end items-center mb-6 space-y-4 sm:space-y-0 sm:space-x-4">
+        
         <input
           type="text"
           placeholder="Search by customer, customer ID, or order ID..."
@@ -525,37 +760,34 @@ export default function Orders() {
 
       {userRole === 'admin' && (
         <div className="mb-6">
-          <FileUpload onFileUpload={handleFileUpload} />
-          
-          {/* CSV Format Instructions */}
-          <div className="mt-4 p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
-            <h3 className="text-sm font-semibold text-blue-800 dark:text-blue-200 mb-2">CSV Upload Format:</h3>
-            <p className="text-xs text-blue-700 dark:text-blue-300 mb-2">Your CSV file should include these columns (in any order):</p>
-            <div className="text-xs font-mono bg-white dark:bg-gray-800 p-2 rounded border overflow-x-auto">
-              <div className="text-gray-600 dark:text-gray-400">customer_name, customer_phone, customer_email, customer_address, product_name, quantity, unit_price, order_source</div>
+          <button
+            onClick={() => setShowAddOrderModal(true)}
+            className="p-2 bg-blue-500 text-white rounded-md hover:bg-blue-600 transition-colors w-full mt-4"
+          >
+            Add Order Manually
+          </button>
+          <div className="flex items-center space-x-4 mt-4">
+            <FileUpload onFileUpload={handleFileUpload} buttonLabel="Upload CSV" />
+            <div className="flex items-center">
+              <h3 className="text-sm font-semibold text-blue-800 dark:text-blue-200 mr-2">CSV Upload Format:</h3>
+              <div className="relative group">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className="w-4 h-4 text-blue-600 dark:text-blue-300 cursor-pointer">
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
+                </svg>
+                <div className="absolute left-1/2 transform -translate-x-1/2 top-full mt-2 w-64 p-3 rounded-lg shadow-lg bg-gray-800 text-white text-xs opacity-0 group-hover:opacity-100 transition-opacity duration-300 z-10">
+                  <p className="mb-1">Your CSV file should include these columns (in any order):</p>
+                  <p className="font-mono">customer_name, customer_phone, customer_email, customer_address, product_name, quantity, unit_price, order_source</p>
+                  <p className="mt-2"><strong>Example:</strong> John Doe, +1234567890, john@email.com, 123 Main St, Product A, 2, 25.50</p>
+                  <p className="mt-1"><strong>Note:</strong> You can also use spaces in column names like "Customer Name" instead of "customer_name"</p>
+                  <div className="absolute bottom-full left-1/2 transform -translate-x-1/2 w-3 h-3 bg-gray-800 rotate-45"></div>
+                </div>
+              </div>
             </div>
-            <p className="text-xs text-blue-600 dark:text-blue-400 mt-2">
-              <strong>Example:</strong> John Doe, +1234567890, john@email.com, 123 Main St, Product A, 2, 25.50, CSV
-            </p>
-            <p className="text-xs text-blue-600 dark:text-blue-400 mt-1">
-              <strong>Note:</strong> You can also use spaces in column names like "Customer Name" instead of "customer_name"
-            </p>
-          </div>
-          
-          <div className="mt-4 space-y-2">
             <DownloadDropdown
               onDownloadCSV={handleDownloadCSV}
               onDownloadExcel={handleDownloadExcel}
               onDownloadPDF={handleDownloadPDF}
             />
-            
-            <button
-              onClick={() => setShowAddOrderModal(true)}
-              className="p-2 bg-blue-500 text-white rounded-md hover:bg-blue-600 transition-colors w-full"
-            >
-              Add Order Manually
-            </button>
-
           </div>
         </div>
       )}
@@ -571,6 +803,7 @@ export default function Orders() {
               <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Type</th>
               <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Order Status</th>
               <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Payment</th>
+              <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Unit Price</th>
               <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Amount</th>
               <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Date</th>
               <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Actions</th>
@@ -579,10 +812,12 @@ export default function Orders() {
           <tbody className="bg-light-pink-100 dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
             {sortedOrders.length === 0 ? (
               <tr>
-                <td colSpan={10} className="px-6 py-4 text-center text-gray-500 dark:text-gray-400">
-                  {loading ? 'Loading orders...' : 
-                   userRole === 'admin' ? 'No orders found. Upload a CSV file or create orders manually.' :
-                   'No orders assigned to you yet. Contact your admin to assign orders.'}
+                <td colSpan={11} className="px-6 py-4 text-center text-gray-500 dark:text-gray-400">
+                  {(() => {
+                    if (loading) return 'Loading orders...';
+                    if (userRole === 'admin') return 'No orders found. Upload a CSV file or create orders manually.';
+                    return 'No orders assigned to you yet. Contact your admin to assign orders.';
+                  })()}
                 </td>
               </tr>
             ) : (
@@ -641,7 +876,29 @@ export default function Orders() {
                     </div>
                   </div>
                 </td>
-                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-300">{formatCurrency(order.amount)}</td>
+                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-300">
+                  {order.order_items && order.order_items.length > 0 ? (
+                    <div className="space-y-1">
+                      {order.order_items.map((item, index) => (
+                        <div key={index} className="text-xs">
+                          {formatCurrency(item.price_per_unit)} ({item.quantity}x)
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    'N/A'
+                  )}
+                </td>
+                <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-300">
+                  {updatingOrderId === parseInt(order.id, 10) ? (
+                    <div className="flex items-center">
+                      <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-blue-500 mr-2"></div>
+                      <span className="text-blue-500">Updating...</span>
+                    </div>
+                  ) : (
+                    formatCurrency(order.amount)
+                  )}
+                </td>
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500 dark:text-gray-300">{order.date}</td>
                 <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                   {userRole === 'admin' ? (
@@ -704,7 +961,7 @@ export default function Orders() {
       {showAssignModal && selectedOrder && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
           <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-lg max-w-md w-full mx-4">
-            <h3 className="text-lg font-semibold mb-4">Assign Order #{selectedOrder.orderId}</h3>
+            <h3 className="text-lg font-semibold mb-4 text-gray-900 dark:text-white">Assign Order #{selectedOrder.orderId}</h3>
             
             <div className="space-y-4">
               <div>
@@ -762,32 +1019,53 @@ export default function Orders() {
       {showAddOrderModal && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
           <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-lg max-w-md w-full mx-4 max-h-[90vh] overflow-y-auto">
-            <h3 className="text-lg font-semibold mb-4">Add New Order</h3>
+            <h3 className="text-lg font-semibold mb-4 text-gray-900 dark:text-white">Add New Order</h3>
             
             <div className="space-y-4">
               <input
                 type="text"
                 placeholder="Customer Name"
-                className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                name="customer_name"
+                className={`w-full p-2 border rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white ${
+                  formErrors.customerName ? 'border-red-500' : 'border-gray-300 dark:border-gray-600'
+                }`}
                 value={newOrder.customerName}
                 onChange={(e) => setNewOrder({...newOrder, customerName: e.target.value})}
               />
+              {formErrors.customerName && (
+                <p className="text-red-500 text-sm mt-1">{formErrors.customerName}</p>
+              )}
               <input
                 type="tel"
                 placeholder="Customer Phone"
-                className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                name="customer_phone"
+                pattern="[6-9][0-9]{9}"
+                title="Please enter a valid 10-digit Indian phone number"
+                className={`w-full p-2 border rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white ${
+                  formErrors.customerPhone ? 'border-red-500' : 'border-gray-300 dark:border-gray-600'
+                }`}
                 value={newOrder.customerPhone}
-                onChange={(e) => setNewOrder({...newOrder, customerPhone: e.target.value})}
+                onChange={(e) => handlePhoneChange(e.target.value)}
               />
+              {formErrors.customerPhone && (
+                <p className="text-red-500 text-sm mt-1">{formErrors.customerPhone}</p>
+              )}
               <input
                 type="email"
                 placeholder="Customer Email"
-                className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                name="customer_email"
+                className={`w-full p-2 border rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white ${
+                  formErrors.customerEmail ? 'border-red-500' : 'border-gray-300 dark:border-gray-600'
+                }`}
                 value={newOrder.customerEmail}
-                onChange={(e) => setNewOrder({...newOrder, customerEmail: e.target.value})}
+                onChange={(e) => handleEmailChange(e.target.value)}
               />
+              {formErrors.customerEmail && (
+                <p className="text-red-500 text-sm mt-1">{formErrors.customerEmail}</p>
+              )}
               <textarea
                 placeholder="Customer Address"
+                name="customer_address"
                 className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                 rows={2}
                 value={newOrder.customerAddress}
@@ -796,28 +1074,37 @@ export default function Orders() {
               <input
                 type="text"
                 placeholder="Product Name"
-                className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
+                name="product_name"
+                className={`w-full p-2 border rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white ${
+                  formErrors.productName ? 'border-red-500' : 'border-gray-300 dark:border-gray-600'
+                }`}
                 value={newOrder.productName}
                 onChange={(e) => setNewOrder({...newOrder, productName: e.target.value})}
               />
+              {formErrors.productName && (
+                <p className="text-red-500 text-sm mt-1">{formErrors.productName}</p>
+              )}
               <input
                 type="number"
                 placeholder="Quantity"
+                name="quantity"
                 min="1"
                 className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                value={newOrder.quantity}
+                value={newOrder.quantity === 1 ? '' : newOrder.quantity}
                 onChange={(e) => setNewOrder({...newOrder, quantity: parseInt(e.target.value) || 1})}
               />
               <input
                 type="number"
                 placeholder="Unit Price"
+                name="unit_price"
                 step="0.01"
                 min="0"
                 className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                value={newOrder.unitPrice}
+                value={newOrder.unitPrice === 0 ? '' : newOrder.unitPrice}
                 onChange={(e) => setNewOrder({...newOrder, unitPrice: parseFloat(e.target.value) || 0})}
               />
               <select
+                name="order_source"
                 className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
                 value={newOrder.orderSource}
                 onChange={(e) => setNewOrder({...newOrder, orderSource: e.target.value})}
@@ -853,24 +1140,24 @@ export default function Orders() {
       {showPaymentModal && selectedPaymentOrder && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
           <div className="bg-white dark:bg-gray-800 p-6 rounded-lg shadow-lg max-w-md w-full mx-4">
-            <h3 className="text-lg font-semibold mb-4">Mark Payment as Paid - Order #{selectedPaymentOrder.orderId}</h3>
+            <h3 className="text-lg font-semibold mb-4 text-gray-900 dark:text-white">Update Unit Price & Mark as Paid - Order #{selectedPaymentOrder.orderId}</h3>
             
             <div className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                  Payment Amount:
+                  Unit Price:
                 </label>
                 <input
                   type="number"
                   step="0.01"
                   min="0"
-                  value={paymentData.amount}
-                  onChange={(e) => setPaymentData({...paymentData, amount: parseFloat(e.target.value) || 0})}
+                  value={paymentData.pricePerUnit}
+                  onChange={(e) => setPaymentData({...paymentData, pricePerUnit: parseFloat(e.target.value) || 0})}
                   className="w-full p-2 border border-gray-300 dark:border-gray-600 rounded-md bg-white dark:bg-gray-700 text-gray-900 dark:text-white"
-                  placeholder="Enter payment amount"
+                  placeholder="Enter unit price"
                 />
               </div>
-              
+
               <div>
                 <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
                   Payment Method:
@@ -888,6 +1175,27 @@ export default function Orders() {
                   <option value="other">Other</option>
                 </select>
               </div>
+
+              {/* Preview of new total amount */}
+              {selectedPaymentOrder && paymentData.pricePerUnit > 0 && (
+                <div className="bg-blue-50 dark:bg-blue-900/20 p-3 rounded-md border border-blue-200 dark:border-blue-800">
+                  <div className="text-sm text-blue-800 dark:text-blue-200">
+                    <strong>Preview:</strong>
+                  </div>
+                  <div className="text-sm text-blue-700 dark:text-blue-300">
+                    Current Total: {formatCurrency(selectedPaymentOrder.amount)}
+                  </div>
+                  {(() => {
+                    const totalQuantity = selectedPaymentOrder.order_items?.reduce((sum, item) => sum + item.quantity, 0) || 0;
+                    const newTotal = totalQuantity * paymentData.pricePerUnit;
+                    return (
+                      <div className="text-sm font-semibold text-green-700 dark:text-green-300">
+                        New Total: {formatCurrency(newTotal)}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
             
             <div className="flex justify-end space-x-2 mt-6">
@@ -899,10 +1207,10 @@ export default function Orders() {
               </button>
               <button
                 onClick={submitPayment}
-                disabled={paymentData.amount <= 0}
+                disabled={paymentData.pricePerUnit <= 0 || isUpdatingPayment}
                 className="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 disabled:opacity-50"
               >
-                Mark as Paid
+                {isUpdatingPayment ? 'Updating...' : 'Mark as Paid & Update Price'}
               </button>
             </div>
           </div>
@@ -910,4 +1218,4 @@ export default function Orders() {
       )}
     </div>
   );
-}
+};

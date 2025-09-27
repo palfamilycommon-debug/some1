@@ -3,9 +3,8 @@ import { pool } from './db.ts';
 import { logger } from './utils/logger.ts';
 import { validateProduct } from './utils/validation.ts';
 import { validatePagination, validateQuantity } from './middleware/validation.ts';
-import { generateUniqueSku } from './utils/sku.ts';
- 
-import { cacheMiddleware, invalidateCache } from './middleware/cache.ts';
+
+import { cacheMiddleware, invalidateUserCache } from './middleware/cache.ts';
 import multer from 'multer';
 import csv from 'csv-parser';
 import { Readable } from 'stream';
@@ -20,26 +19,33 @@ router.get('/', validatePagination, cacheMiddleware(60), async (req: Request, re
   try {
     const { page = 1, limit = 10, category, search, lowStock } = req.query;
     const offset = (Number(page) - 1) * Number(limit);
-    const limitNum = Math.min(Number(limit), 100); // Cap at 100
-    
+    // Allow higher limits for loading all products, but cap at 1000 for safety
+    const limitNum = Math.min(Number(limit), 1000);
+
+    console.log('🔍 Inventory API - Request params:', { page, limit, category, search, lowStock });
+    console.log('👤 Session userId:', (req as any).session?.userId);
+
     const userResult = await client.query(
       'SELECT merchant_id FROM oms.users WHERE user_id = $1',
       [(req as any).session.userId]
     );
-    
+
+    console.log('👤 User lookup result:', userResult.rows);
+
     if (userResult.rows.length === 0) {
       return res.status(401).json({ message: 'User not found' });
     }
-    
+
     const merchantId = userResult.rows[0].merchant_id;
-    
+    console.log('🏪 Merchant ID:', merchantId);
+
     // Optimized query with proper joins and indexes
     let query = `
       SELECT p.product_id, p.product_name, p.sku, p.description, p.category, p.created_at,
              i.quantity_available, i.reorder_level, i.cost_price as unit_price,
              (i.quantity_available <= i.reorder_level) as is_low_stock,
              COUNT(*) OVER() as total_count
-      FROM oms.products p 
+      FROM oms.products p
       INNER JOIN oms.inventory i ON p.product_id = i.product_id
       WHERE p.merchant_id = $1
     `;
@@ -65,8 +71,17 @@ router.get('/', validatePagination, cacheMiddleware(60), async (req: Request, re
     query += ` ORDER BY p.product_id DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
     params.push(limitNum, offset);
 
+    console.log('🔍 SQL Query:', query);
+    console.log('🔍 SQL Params:', params);
+
     const result = await client.query(query, params);
-    
+
+    console.log('📊 Query result:', {
+      rowCount: result.rows.length,
+      totalCount: result.rows[0]?.total_count,
+      firstRow: result.rows[0]
+    });
+
     res.json({
       products: result.rows,
       pagination: {
@@ -128,7 +143,7 @@ router.post('/', async (req: Request, res: Response) => {
     `, [merchantId, name, sku, description, category]);
 
     // Invalidate cache after creating product
-    invalidateCache('/api/inventory');
+    invalidateUserCache((req as any).session.userId);
     
     res.status(201).json({
       message: 'Product created successfully',
@@ -206,6 +221,9 @@ router.get('/low-stock', cacheMiddleware(30), async (req: Request, res: Response
       ORDER BY i.quantity_available ASC
     `, [merchantId]);
 
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     res.json(result.rows);
   } catch (error) {
     logger.error('Error fetching low stock products', error instanceof Error ? error.message : String(error));
@@ -231,9 +249,8 @@ router.post('/bulk-update', async (req: Request, res: Response) => {
     const merchantId = userResult.rows[0].merchant_id;
     
     await client.query('BEGIN');
-    
     const { updates } = req.body;
-    const results = [];
+    const results: any[] = [];
 
     for (const update of updates) {
       const result = await client.query(`
@@ -250,6 +267,9 @@ router.post('/bulk-update', async (req: Request, res: Response) => {
 
     await client.query('COMMIT');
     
+    // Invalidate user cache immediately after commit to ensure fresh data
+    invalidateUserCache((req as any).session.userId);
+    
     res.json({ message: `${results.length} products updated successfully`, products: results });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -260,6 +280,140 @@ router.post('/bulk-update', async (req: Request, res: Response) => {
   }
 });
 
+
+
+// CSV upload endpoint for stock updates
+router.post('/update-stock-csv', upload.single('file'), async (req: Request, res: Response) => {
+  logger.info('POST /api/inventory/update-stock-csv - Request received', {
+    fileName: req.file?.originalname,
+    fileSize: req.file?.size,
+    userId: (req as any).session?.userId,
+    sessionExists: !!(req as any).session
+  });
+
+  const client = await pool.connect();
+  try {
+    if (!req.file) {
+      logger.error('No file uploaded for stock update');
+      return res.status(400).json({ message: 'No file uploaded' });
+    }
+
+    const userResult = await client.query(
+      'SELECT merchant_id FROM oms.users WHERE user_id = $1',
+      [(req as any).session.userId]
+    );
+
+    logger.info('User lookup for stock update CSV', { userFound: userResult.rows.length > 0, userId: (req as any).session.userId });
+
+    if (userResult.rows.length === 0) {
+      logger.error('User not found for stock update CSV', { userId: (req as any).session.userId });
+      return res.status(401).json({ message: 'User not found' });
+    }
+
+    const merchantId = userResult.rows[0].merchant_id;
+    logger.info('Processing stock update CSV for merchant', { merchantId });
+    const products: any[] = [];
+    const errors: string[] = [];
+    const updatedProducts: any[] = [];
+
+    const stream = Readable.from(req.file.buffer.toString());
+
+    await new Promise((resolve, reject) => {
+      stream
+        .pipe(csv())
+        .on('data', (row) => {
+          try {
+            const product = {
+              name: row.product_name || row['Product Name'],
+              sku: row.sku || row['SKU'],
+              stock: parseInt(row.stock || row['Stock']) || 0
+            };
+
+            if (!product.name && !product.sku) {
+              errors.push(`Missing product name and SKU in row: ${JSON.stringify(row)}`);
+              return;
+            }
+
+            if (product.stock < 0) {
+              errors.push(`Invalid stock quantity (${product.stock}) in row: ${JSON.stringify(row)}`);
+              return;
+            }
+
+            products.push(product);
+          } catch (error) {
+            errors.push(`Error parsing row: ${JSON.stringify(row)} - ${error}`);
+          }
+        })
+        .on('end', resolve)
+        .on('error', reject);
+    });
+
+    if (products.length === 0) {
+      return res.status(400).json({ message: 'No valid products found in CSV', errors });
+    }
+
+    await client.query('BEGIN');
+
+    for (const productData of products) {
+      try {
+        logger.info('Processing stock update from CSV', { productData });
+
+        let updateResult;
+
+        // Try to update by product name first
+        if (productData.name) {
+          updateResult = await client.query(
+            'UPDATE oms.inventory SET quantity_available = $1, updated_at = CURRENT_TIMESTAMP WHERE merchant_id = $2 AND product_id IN (SELECT product_id FROM oms.products WHERE product_name = $3 AND merchant_id = $2) RETURNING *',
+            [productData.stock, merchantId, productData.name]
+          );
+        } else {
+          // Update by SKU
+          updateResult = await client.query(
+            'UPDATE oms.inventory SET quantity_available = $1, updated_at = CURRENT_TIMESTAMP WHERE sku = $2 AND merchant_id = $3 RETURNING *',
+            [productData.stock, productData.sku, merchantId]
+          );
+        }
+
+        if (updateResult.rows.length > 0) {
+          logger.info('Stock updated from CSV', { productId: updateResult.rows[0].product_id, newStock: productData.stock });
+          updatedProducts.push({ productId: updateResult.rows[0].product_id, sku: updateResult.rows[0].sku, newStock: productData.stock });
+        } else {
+          errors.push(`Product not found: ${productData.name || productData.sku}`);
+        }
+      } catch (error: any) {
+        console.error('Error updating stock from CSV:', error);
+        logger.error('Error updating stock from CSV', error instanceof Error ? error.message : String(error));
+        errors.push(`Error updating stock for ${productData.name || productData.sku}: ${String(error)}`);
+      }
+    }
+
+    await client.query('COMMIT');
+
+    logger.info('Stock update CSV processing completed', {
+      totalParsed: products.length,
+      updated: updatedProducts.length,
+      errors: errors.length
+    });
+
+    // Invalidate user cache immediately after commit to ensure fresh data
+    invalidateUserCache((req as any).session.userId);
+
+    res.json({
+      message: `Successfully updated stock for ${updatedProducts.length} products`,
+      updated: updatedProducts.length,
+      errors: errors.length,
+      errorDetails: errors
+    });
+
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Error processing stock update CSV upload:', error);
+    logger.error('Error processing stock update CSV upload - DETAILED', error instanceof Error ? error.message : String(error));
+    res.status(500).json({ message: 'Failed to process CSV upload', error: error instanceof Error ? error.message : String(error) });
+  } finally {
+    client.release();
+  }
+});
 
 
 // CSV upload endpoint for inventory
@@ -294,6 +448,7 @@ router.post('/upload-csv', upload.single('file'), async (req: Request, res: Resp
     logger.info('Processing CSV for merchant', { merchantId });
     const products: any[] = [];
     const errors: string[] = [];
+    const createdProducts: any[] = [];
 
     const stream = Readable.from(req.file.buffer.toString());
     
@@ -330,25 +485,20 @@ router.post('/upload-csv', upload.single('file'), async (req: Request, res: Resp
 
     await client.query('BEGIN');
     
-    const createdProducts = [];
-    
     for (const productData of products) {
       try {
         logger.info('Processing product from CSV', { productData });
         
-        // Auto-generate unique SKU
-        const sku = await generateUniqueSku(merchantId);
-        logger.info('Generated SKU for CSV product', { sku, productName: productData.name });
-        
-        // Create product
-        logger.info('Creating product from CSV', { merchantId, name: productData.name, sku, category: productData.category });
+        // Create product (database will auto-generate SKU)
+        logger.info('Creating product from CSV', { merchantId, name: productData.name, category: productData.category });
         const productResult = await client.query(
-          'INSERT INTO oms.products (merchant_id, product_name, sku, category) VALUES ($1, $2, $3, $4) RETURNING product_id',
-          [merchantId, productData.name, sku, productData.category]
+          'INSERT INTO oms.products (merchant_id, product_name, category) VALUES ($1, $2, $3) RETURNING product_id, sku',
+          [merchantId, productData.name, productData.category]
         );
         
         const productId = productResult.rows[0].product_id;
-        logger.info('Product created from CSV', { productId });
+        const sku = productResult.rows[0].sku; // Fetch auto-generated SKU from database
+        logger.info('Product created from CSV', { productId, sku });
         
         // Create inventory record
         logger.info('Creating inventory from CSV', { merchantId, productId, sku, stock: productData.stock, reorderLevel: productData.reorderLevel, unitPrice: productData.unitPrice });
@@ -358,11 +508,11 @@ router.post('/upload-csv', upload.single('file'), async (req: Request, res: Resp
         );
         
         logger.info('Inventory created from CSV', { productId });
-        createdProducts.push({ productId, ...productData });
-      } catch (error) {
+        createdProducts.push({ productId, sku, ...productData });
+      } catch (error: any) {
         console.error('Error creating product from CSV:', error);
         logger.error('Error creating product from CSV', error instanceof Error ? error.message : String(error));
-        errors.push(`Error creating product ${productData.name}: ${error}`);
+        errors.push(`Error creating product ${productData.name}: ${String(error)}`);
       }
     }
     
@@ -376,6 +526,9 @@ router.post('/upload-csv', upload.single('file'), async (req: Request, res: Resp
     
     // Trigger inventory reload by logging completion
     logger.info('CSV upload completed - inventory should be refreshed');
+    
+    // Invalidate user cache immediately after commit to ensure fresh data
+    invalidateUserCache((req as any).session.userId);
     
     res.json({
       message: `Successfully processed ${createdProducts.length} products`,
@@ -471,19 +624,16 @@ router.post('/add-product', validateQuantity, async (req: Request, res: Response
     await client.query('BEGIN');
     logger.info('Transaction started');
     
-    // Auto-generate unique SKU
-    const sku = await generateUniqueSku(merchantId);
-    logger.info('Generated SKU', { sku });
-    
-    // Create product
-    logger.info('Creating product', { merchantId, name, sku, category });
+    // Create product (database will auto-generate SKU)
+    logger.info('Creating product', { merchantId, name, category });
     const productResult = await client.query(
-      'INSERT INTO oms.products (merchant_id, product_name, sku, category) VALUES ($1, $2, $3, $4) RETURNING product_id',
-      [merchantId, name, sku, category]
+      'INSERT INTO oms.products (merchant_id, product_name, category) VALUES ($1, $2, $3) RETURNING product_id, sku',
+      [merchantId, name, category]
     );
     
     const productId = productResult.rows[0].product_id;
-    logger.info('Product created', { productId });
+    const sku = productResult.rows[0].sku; // Fetch auto-generated SKU from database
+    logger.info('Product created', { productId, sku });
     
     // Create inventory record
     logger.info('Creating inventory record', { merchantId, productId, sku, stock, reorderLevel, unitPrice });
@@ -495,16 +645,130 @@ router.post('/add-product', validateQuantity, async (req: Request, res: Response
     await client.query('COMMIT');
     logger.info('Transaction committed successfully');
     logger.info('Manual product addition completed - inventory should be refreshed');
-    
-    // Invalidate cache after adding product
-    invalidateCache('/api/inventory');
-    
+
+    // Invalidate user cache immediately after commit
+    invalidateUserCache((req as any).session.userId);
+
     res.json({ message: 'Product added successfully', productId });
   } catch (error) {
     await client.query('ROLLBACK');
     console.error('Error adding product:', error);
     logger.error('Error adding product - DETAILED', error instanceof Error ? error.message : String(error));
     res.status(500).json({ message: 'Failed to add product', error: error instanceof Error ? error.message : String(error) });
+  } finally {
+    client.release();
+  }
+});
+
+// Update product stock manually
+router.patch('/:id/stock', validateQuantity, async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+    const { quantity } = req.body;
+
+    if (quantity === undefined || quantity < 0) {
+      return res.status(400).json({ message: 'Valid quantity is required' });
+    }
+
+    const userResult = await client.query(
+      'SELECT merchant_id FROM oms.users WHERE user_id = $1',
+      [(req as any).session.userId]
+    );
+
+    if (userResult.rows.length === 0) {
+      return res.status(401).json({ message: 'User not found' });
+    }
+
+    const merchantId = userResult.rows[0].merchant_id;
+
+    const result = await client.query(
+      'UPDATE oms.inventory SET quantity_available = $1, updated_at = CURRENT_TIMESTAMP WHERE product_id = $2 AND merchant_id = $3 RETURNING *',
+      [quantity, id, merchantId]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ message: 'Product not found or not associated with your merchant' });
+    }
+
+    res.json({ message: 'Product stock updated successfully', product: result.rows[0] });
+  } catch (error) {
+    logger.error('Error updating product stock manually', error instanceof Error ? error.message : String(error));
+    res.status(500).json({ message: 'Failed to update product stock' });
+  } finally {
+    client.release();
+  }
+});
+
+// Update product (both name and stock)
+router.patch('/:id/update', async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    const { id } = req.params;
+    const { productName, quantity, reorderLevel } = req.body;
+
+    const userResult = await client.query(
+      'SELECT merchant_id FROM oms.users WHERE user_id = $1',
+      [(req as any).session.userId]
+    );
+
+    if (userResult.rows.length === 0) {
+      return res.status(401).json({ message: 'User not found' });
+    }
+
+    const merchantId = userResult.rows[0].merchant_id;
+
+    await client.query('BEGIN');
+
+    // Update product name if provided
+    if (productName) {
+      const productResult = await client.query(
+        'UPDATE oms.products SET product_name = $1, updated_at = CURRENT_TIMESTAMP WHERE product_id = $2 AND merchant_id = $3 RETURNING *',
+        [productName, id, merchantId]
+      );
+
+      if (productResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Product not found or not associated with your merchant' });
+      }
+    }
+
+    // Update stock if provided
+    if (quantity !== undefined && quantity >= 0) {
+      const inventoryResult = await client.query(
+        'UPDATE oms.inventory SET quantity_available = $1, updated_at = CURRENT_TIMESTAMP WHERE product_id = $2 AND merchant_id = $3 RETURNING *',
+        [quantity, id, merchantId]
+      );
+
+      if (inventoryResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Product inventory not found or not associated with your merchant' });
+      }
+    }
+
+    // Update reorder level if provided
+    if (reorderLevel !== undefined && reorderLevel >= 0) {
+      const reorderResult = await client.query(
+        'UPDATE oms.inventory SET reorder_level = $1, updated_at = CURRENT_TIMESTAMP WHERE product_id = $2 AND merchant_id = $3 RETURNING *',
+        [reorderLevel, id, merchantId]
+      );
+
+      if (reorderResult.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Product inventory not found or not associated with your merchant' });
+      }
+    }
+
+    await client.query('COMMIT');
+
+    // Invalidate user cache after update
+    invalidateUserCache((req as any).session.userId);
+
+    res.json({ message: 'Product updated successfully' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    logger.error('Error updating product', error instanceof Error ? error.message : String(error));
+    res.status(500).json({ message: 'Failed to update product' });
   } finally {
     client.release();
   }

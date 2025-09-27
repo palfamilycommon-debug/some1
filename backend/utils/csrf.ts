@@ -1,4 +1,4 @@
-import { Request } from 'express';
+import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 
 const CSRF_SECRET = process.env.CSRF_SECRET || 'your-csrf-secret-change-in-production';
@@ -30,4 +30,18 @@ export function verifyCSRFToken(req: Request, token: string): boolean {
   }
   
   return crypto.timingSafeEqual(expectedBuffer, tokenBuffer);
+}
+
+export function csrfProtection(req: Request, res: Response, next: NextFunction) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    // For GET requests, just generate a token and attach it to locals
+    res.locals.csrfToken = generateCSRFToken(req);
+    return next();
+  }
+
+  const token = req.body._csrf || req.headers['x-csrf-token'];
+  if (!token || !verifyCSRFToken(req, token)) {
+    return res.status(403).json({ message: 'Invalid CSRF token' });
+  }
+  next();
 }

@@ -1,7 +1,6 @@
 import { lazy, Suspense } from 'react';
-import { Route, Switch } from 'wouter';
+import { Route, Switch, Redirect } from 'wouter';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { WebSocketProvider } from './context/WebSocketContext';
 import { ThemeProvider } from './context/ThemeContext';
 import Sidebar from './components/Sidebar';
 
@@ -18,54 +17,51 @@ const Settings = lazy(() => import('./pages/Settings'));
 const Login = lazy(() => import('./pages/Login'));
 const Landing = lazy(() => import('./pages/Landing'));
 const Signup = lazy(() => import('./pages/Signup'));
-
 function AppContent() {
   const { user } = useAuth();
 
   return (
-    <WebSocketProvider url="ws://localhost:8080">
-      <Suspense fallback={<div>Loading...</div>}>
-        <Switch>
-          <Route path="/login" component={Login} />
-          <Route path="/signup" component={Signup} />
-          <Route path="/" component={user ? (user.role === 'admin' ? Dashboard : EmployeeDashboard) : Landing} />
-          
-          {/* Protected routes with sidebar layout */}
-          <Route path="/:rest*">
-            {user ? (
-              <div className="flex h-screen overflow-hidden">
-                <Sidebar />
-                <div className="flex-grow overflow-auto bg-gray-100 dark:bg-gray-900">
-                  <Switch>
-                    {user?.role === 'admin' ? (
-                      // Admin routes
-                      <>
-                        <Route path="/dashboard" component={Dashboard} />
-                        <Route path="/orders" component={Orders} />
-                        <Route path="/inventory" component={Inventory} />
-                        <Route path="/invoices" component={Invoices} />
-                        <Route path="/reports" component={Reports} />
-                        <Route path="/suppliers" component={Suppliers} />
-                        <Route path="/settings" component={Settings} />
-                      </>
-                    ) : (
-                      // Employee routes
-                      <>
-                        <Route path="/orders" component={EmployeeOrders} />
-                        <Route path="/inventory" component={EmployeeInventory} />
-                        <Route path="/settings" component={Settings} />
-                      </>
-                    )}
-                  </Switch>
-                </div>
+    <Suspense fallback={<div>Loading...</div>}>
+      <Switch>
+        <Route path="/login" component={Login} />
+        <Route path="/signup" component={Signup} />
+        <Route path="/" component={Landing} />
+        {/* Protected routes with sidebar layout */}
+        <Route path="/:rest*">
+          {user ? (
+            <div className="flex h-screen overflow-hidden">
+              <Sidebar />
+              <div className="flex-grow overflow-auto bg-gray-100 dark:bg-gray-900">
+                <Switch>
+                  {user?.role === 'admin' ? (
+                    // Admin routes
+                    <>
+                      <Route path="/dashboard" component={Dashboard} />
+                      <Route path="/orders" component={Orders} />
+                      <Route path="/inventory" component={Inventory} />
+                      <Route path="/invoices" component={Invoices} />
+                      <Route path="/reports" component={Reports} />
+                      <Route path="/suppliers" component={Suppliers} />
+                      <Route path="/settings" component={Settings} />
+                    </>
+                  ) : (
+                    // Employee routes
+                    <>
+                      <Route path="/employee-dashboard" component={EmployeeDashboard} />
+                      <Route path="/employee-orders" component={EmployeeOrders} />
+                      <Route path="/employee-inventory" component={EmployeeInventory} />
+                      <Route path="/settings" component={Settings} />
+                    </>
+                  )}
+                </Switch>
               </div>
-            ) : (
-              <Login />
-            )}
-          </Route>
-        </Switch>
-      </Suspense>
-    </WebSocketProvider>
+            </div>
+          ) : (
+            <Redirect to="/login" />
+          )}
+        </Route>
+      </Switch>
+    </Suspense>
   );
 }
 

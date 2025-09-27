@@ -9,10 +9,10 @@ const pool = new Pool({
   },
   max: 20,  // Increased for better concurrency
   min: 5,   // Keep more connections ready
-  idleTimeoutMillis: 10000, // Faster cleanup
-  connectionTimeoutMillis: 1000, // Faster timeout
-  statement_timeout: 5000, // 5 second query timeout
-  query_timeout: 5000,
+  idleTimeoutMillis: 30000, // Increased timeout
+  connectionTimeoutMillis: 10000, // Increased connection timeout
+  statement_timeout: 10000, // 10 second query timeout
+  query_timeout: 10000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10000
 });

@@ -1,0 +1,11 @@
+1>After manual product creation you opened on a modal that is uncategorized empty and does function if you fill the fields but you can press outside that modal and it will load the update . 
+2> When placing order double click places order for the same customer two orders get assigned to the same cus , but with diff ord id ..
+3>Logout doesnt kill session , you can browse back to the pages and still have active login , we dont post APi calls for logour or session kill .
+4>CSV upload in inventory bulk uploading: suppose i add 10 products the previous orders get overwritten by them and there is no way to track them back even with PID 
+
+
+
+
+**fixing : 
+**feature add : 
+

@@ -219,37 +219,42 @@ export default function Invoices() {
       </div>
 
       {userRole === 'admin' && (
-        <div className="mb-6">
-          <FileUpload onFileUpload={handleFileUpload} />
+        <div className="mb-6 flex flex-col sm:flex-row items-center space-y-4 sm:space-y-0 sm:space-x-4">
+          <FileUpload onFileUpload={handleFileUpload} buttonLabel="Upload CSV" />
           
-          <div className="mt-4 p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
-            <h3 className="text-sm font-semibold text-blue-800 dark:text-blue-200 mb-2">CSV Upload Format:</h3>
-            <p className="text-xs text-blue-700 dark:text-blue-300 mb-2">Your CSV file should include these columns:</p>
-            <div className="text-xs font-mono bg-white dark:bg-gray-800 p-2 rounded border overflow-x-auto">
-              <div className="text-gray-600 dark:text-gray-400">order_id, due_date, status</div>
+          <div className="p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg flex items-center">
+            <h3 className="text-sm font-semibold text-blue-800 dark:text-blue-200 mr-2">CSV Upload Format:</h3>
+            <div className="relative group">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className="w-4 h-4 text-blue-600 dark:text-blue-300 cursor-pointer">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z" />
+                </svg>
+                <div className="absolute left-1/2 transform -translate-x-1/2 bottom-full mb-2 w-64 p-3 rounded-lg shadow-lg bg-gray-800 text-white text-xs opacity-0 group-hover:opacity-100 transition-opacity duration-300 z-10">
+                    <p className="mb-1">Your CSV file should include these columns:</p>
+                    <p className="font-mono">order_id, due_date, status</p>
+                    <p className="mt-2"><strong>Example:</strong> 1, 2024-02-15, pending</p>
+                    <p className="mt-1"><strong>Note:</strong> Invoice ID will be auto-generated for each invoice</p>
+                    <div className="absolute top-full left-1/2 transform -translate-x-1/2 w-3 h-3 bg-gray-800 rotate-45"></div>
+                </div>
             </div>
-            <p className="text-xs text-blue-600 dark:text-blue-400 mt-2">
-              <strong>Example:</strong> 1, 2024-02-15, pending
-            </p>
-          </div>
-          
-          <div className="mt-4 space-y-2">
-            <button
-              onClick={() => setShowAddModal(true)}
-              className="p-2 bg-blue-500 text-white rounded-md hover:bg-blue-600 transition-colors w-full"
-            >
-              Create Invoice Manually
-            </button>
-            
-            <DownloadDropdown
-              onDownloadCSV={handleDownloadCSV}
-              onDownloadExcel={handleDownloadExcel}
-              onDownloadPDF={handleDownloadPDF}
-            />
           </div>
         </div>
       )}
 
+      <div className="mt-4 space-y-2">
+        <button
+          onClick={() => setShowAddModal(true)}
+          className="p-2 bg-blue-500 text-white rounded-md hover:bg-blue-600 transition-colors w-full"
+        >
+          Create Invoice Manually
+        </button>
+        
+        <DownloadDropdown
+          onDownloadCSV={handleDownloadCSV}
+          onDownloadExcel={handleDownloadExcel}
+          onDownloadPDF={handleDownloadPDF}
+        />
+      </div>
+      
       <div className="overflow-x-auto bg-light-pink-100 dark:bg-gray-800 rounded-lg shadow mb-6">
         <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
           <thead className="bg-gray-50 dark:bg-gray-700">

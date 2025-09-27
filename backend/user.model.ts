@@ -12,7 +12,7 @@ export interface User {
   password_hash: string;
   role: string;
   created_at: Date;
-  updated_at: Date;
+  merchant_id: string;
 }
 
 export async function hashPassword(password: string): Promise<string> {

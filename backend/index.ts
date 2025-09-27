@@ -3,8 +3,10 @@ import multer from 'multer';
 import session from "express-session";
 import cookieParser from "cookie-parser";
 import 'dotenv/config';
-import express, { type Request, Response, NextFunction } from "express";
+import express, { type Request, Response, NextFunction, Application } from "express";
 import cors from 'cors';
+import http from 'http';
+import { Server as SocketIOServer } from 'socket.io';
 
 import { logger } from './utils/logger.js';
 import { sanitizeInput, preventUrlManipulation } from './middleware/validation.js';
@@ -18,12 +20,60 @@ declare global {
     interface Request {
       session: import("express-session").Session & Partial<import("express-session").SessionData>;
     }
+    interface Application {
+      io: SocketIOServer;
+    }
   }
 }
 
 // Basic HTTP configuration
 const PORT = process.env.PORT || 5001;
 const app = express();
+const server = http.createServer(app);
+const io = new SocketIOServer(server, {
+  cors: {
+    origin: [
+      'http://localhost:3000',
+      'http://localhost:5173',
+      'http://localhost:5001',
+      'http://127.0.0.1:3000',
+      'http://127.0.0.1:5173',
+      'http://127.0.0.1:5000'
+    ],
+    credentials: true
+  },
+  transports: ['websocket', 'polling'] // Enable both WebSocket and polling transports
+});
+
+io.on('connection', (socket) => {
+  logger.info('New WebSocket client connected', {
+    id: socket.id,
+    transport: socket.conn.transport.name,
+    userAgent: socket.conn.request.headers['user-agent']
+  });
+
+  // Handle connection events
+  socket.on('disconnect', (reason) => {
+    logger.info('WebSocket client disconnected', {
+      id: socket.id,
+      reason: reason
+    });
+  });
+
+  socket.on('error', (error) => {
+    logger.error('WebSocket error', {
+      id: socket.id,
+      error: error.message
+    });
+  });
+
+  // Send welcome message to confirm connection
+  socket.emit('welcome', {
+    message: 'Connected to WebSocket server',
+    timestamp: new Date().toISOString(),
+    serverPort: PORT
+  });
+});
 
 const isProd = process.env.NODE_ENV === 'production';
 logger.info(`Starting server in ${isProd ? 'production' : 'development'} mode...`);
@@ -118,11 +168,18 @@ app.use(compression({
 app.use(preventUrlManipulation);
 app.use(sanitizeInput);
 
-// Rate limiting
+// Rate limiting - Apply to specific methods and paths
 app.use('/api/', apiLimiter);
 app.use('/api/auth/', authLimiter);
 app.use('/api/*/upload*', uploadLimiter);
-app.use('/api/orders', orderLimiter);
+
+// Apply orderLimiter only to write operations (POST, PUT, PATCH, DELETE)
+app.use('/api/orders', (req, res, next) => {
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    return orderLimiter(req, res, next);
+  }
+  next();
+});
 
 // Response optimization
 app.use(selectFields);
@@ -236,7 +293,7 @@ async function setupRoutes() {
   try {
     logger.info('Attempting to load full routes...');
     const { registerRoutes } = await import('./routes.ts');
-    registerRoutes(app);
+    registerRoutes(app); // Pass io to registerRoutes
     logger.info('Full routes loaded successfully');
     return app;
   } catch (error) {
@@ -260,9 +317,9 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 async function startServer() {
   try {
     // Try to setup full routes first
-    const server = await setupRoutes();
+    const httpServer = await setupRoutes();
     
-    if (server) {
+    if (httpServer) {
       server.listen(PORT, () => {
         logger.info(`Server running on port ${PORT}`);
       });
